@@ -3,5 +3,7 @@
 __pycache__/
 .env
 tests/
+research/
+models/
 
 AGENTS.md
