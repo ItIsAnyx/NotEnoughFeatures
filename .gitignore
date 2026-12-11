@@ -1,9 +1,31 @@
 .venv/
 .idea/
 __pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+.coverage
+.coverage.*
+node_modules/
 .env
+.env.*
+!.env.example
 tests/
 research/
 models/
+.nef-runtime/
+diagrams/
 
-AGENTS.md
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+/prod*.sql
+/prod*.dump
+/prod*.backup
+# Public CA used by docker-compose.yml.
+!/prod-ca-2021.crt
+
+/AGENTS.md

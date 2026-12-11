@@ -15,6 +15,10 @@ class ForestConfig(ContractModel):
     max_depth: int | None = Field(default=None, ge=1, strict=True)
 
 
+class NeighborsConfig(ContractModel):
+    n_neighbors: int = Field(default=5, ge=1, strict=True)
+
+
 def classifier(block_type: str, name: str, config: type[ContractModel]) -> BlockSpec:
     return block_spec(
         block_type,
@@ -34,5 +38,9 @@ def random_forest() -> BlockSpec:
     return classifier("nef.model.random_forest", "Random Forest", ForestConfig)
 
 
+def nearest_neighbors() -> BlockSpec:
+    return classifier("nef.model.knn", "K-Nearest Neighbors", NeighborsConfig)
+
+
 class RegistryGroup:
-    block_factories = (logistic_regression, random_forest)
+    block_factories = (logistic_regression, random_forest, nearest_neighbors)

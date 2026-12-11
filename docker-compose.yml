@@ -1,0 +1,84 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nef}
+      POSTGRES_USER: ${POSTGRES_USER:-nef}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nef-local-dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    networks:
+      - local_data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      POSTGRES_HOST: db
+      NEF_RUNTIME_DIR: /var/lib/nef
+      NEF_OLLAMA_URL: ${NEF_OLLAMA_URL:-http://host.docker.internal:11434/v1/}
+      NEF_OPENAI_URL: ${NEF_OPENAI_URL:-https://api.openai.com/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      POSTGRES_DB: ${POSTGRES_DB:-nef}
+      POSTGRES_USER: ${POSTGRES_USER:-nef}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nef-local-dev}
+      NEF_SUPABASE_URL: ${NEF_SUPABASE_URL:-}
+      NEF_SUPABASE_PUBLISHABLE_KEY: ${NEF_SUPABASE_PUBLISHABLE_KEY:-}
+      NEF_CLOUD_HOST: ${NEF_CLOUD_HOST:-}
+      NEF_CLOUD_PORT: ${NEF_CLOUD_PORT:-5432}
+      NEF_CLOUD_DB: ${NEF_CLOUD_DB:-postgres}
+      NEF_CLOUD_USER: ${NEF_CLOUD_USER:-nef_app}
+      NEF_CLOUD_PASSWORD: ${NEF_CLOUD_PASSWORD:-}
+      NEF_CLOUD_SSL_ROOT_CERT: /run/secrets/supabase_ca
+    volumes:
+      - runtime_data:/var/lib/nef
+    secrets:
+      - supabase_ca
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    networks:
+      - local_data
+      - web
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health/ready', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:80"
+    networks:
+      - web
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1/ && wget -qO /dev/null http://127.0.0.1/api/health/ready"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+networks:
+  local_data:
+  web:
+
+volumes:
+  postgres_data:
+  runtime_data:
+
+secrets:
+  supabase_ca:
+    file: ${NEF_SUPABASE_CA_FILE:-./prod-ca-2021.crt}

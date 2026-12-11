@@ -1,7 +1,7 @@
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 
 class ContractModel(BaseModel):
@@ -30,6 +30,11 @@ class WorkflowEdge(ContractModel):
     target_port: str = Field(alias="targetPort")
 
 
+class WorkflowBoundaries(ContractModel):
+    starts: list[UUID] | None = Field(default=None, exclude_if=lambda value: value is None)
+    finishes: list[UUID] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class Workflow(ContractModel):
     schema_version: Literal["1"] = Field(alias="schemaVersion")
     application_version: Literal["0.1"] = Field(alias="applicationVersion")
@@ -37,6 +42,8 @@ class Workflow(ContractModel):
     name: str = Field(min_length=1)
     nodes: list[WorkflowNode]
     edges: list[WorkflowEdge]
+    boundaries: WorkflowBoundaries | None = Field(default=None, exclude_if=lambda value: value is None)
+    plugins: list[dict[str, JsonValue]] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 Capability = str | bool | list[str]
@@ -44,8 +51,10 @@ Capability = str | bool | list[str]
 
 class Port(ContractModel):
     type: str
+    accepted_types: list[str] | None = Field(alias="acceptedTypes", default=None, exclude_if=lambda value: value is None)
     cardinality: Literal["single", "collection"] = "single"
     required: bool = True
+    ordered: bool = Field(default=False, exclude_if=lambda value: not value)
     capabilities: dict[str, Capability] = Field(default_factory=dict)
     requires: dict[str, Capability] = Field(default_factory=dict)
 
@@ -59,7 +68,8 @@ class BlockDefinition(ContractModel):
     config_schema: dict[str, Any] = Field(alias="configSchema")
     inputs: dict[str, Port] = Field(default_factory=dict)
     outputs: dict[str, Port] = Field(default_factory=dict)
-    execution_supported: Literal[False] = Field(default=False, alias="executionSupported")
+    dynamic_outputs: bool = Field(alias="dynamicOutputs", default=False, exclude_if=lambda value: not value)
+    execution_supported: bool = Field(default=False, alias="executionSupported")
 
 
 class Diagnostic(ContractModel):

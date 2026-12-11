@@ -8,8 +8,9 @@ from .registry import BlockRegistry
 
 def contract_errors(output: Port, input_port: Port) -> list[tuple[str, str]]:
     errors = []
-    if output.type != input_port.type:
-        errors.append(("TYPE_MISMATCH", f"Expected {input_port.type}, received {output.type}."))
+    allowed_types = input_port.accepted_types or [input_port.type]
+    if output.type not in allowed_types:
+        errors.append(("TYPE_MISMATCH", f"Expected {' or '.join(allowed_types)}, received {output.type}."))
     if output.cardinality == "collection" and input_port.cardinality == "single":
         errors.append(("CARDINALITY_MISMATCH", "A collection output cannot feed a single input."))
     if input_port.required and not output.required:
@@ -40,6 +41,7 @@ def validate_workflow(workflow: Workflow, registry: BlockRegistry) -> Validation
 
     nodes = {}
     specs = {}
+    configs = {}
     for node in workflow.nodes:
         if node.id in nodes:
             report("DUPLICATE_NODE_ID", "Node IDs must be unique.", node=node.id)
@@ -51,7 +53,7 @@ def validate_workflow(workflow: Workflow, registry: BlockRegistry) -> Validation
             continue
         specs[node.id] = spec
         try:
-            spec.config_model.model_validate(node.config)
+            configs[node.id] = spec.config_model.model_validate(node.config)
         except ValidationError as exc:
             for error in exc.errors():
                 report("INVALID_CONFIG", error["msg"], node=node.id, path=list(error["loc"]))
@@ -59,7 +61,20 @@ def validate_workflow(workflow: Workflow, registry: BlockRegistry) -> Validation
     if not nodes:
         report("EMPTY_WORKFLOW", "A workflow must contain at least one node.")
 
+    if workflow.boundaries is not None:
+        for role, ids in (("start", workflow.boundaries.starts), ("finish", workflow.boundaries.finishes)):
+            if ids is None:
+                continue
+            if not ids:
+                report("MISSING_BOUNDARY", f"Select a {role} block.")
+            if len(ids) != len(set(ids)):
+                report("DUPLICATE_BOUNDARY", f"Duplicate {role} block.")
+            for node_id in ids:
+                if node_id not in nodes:
+                    report("UNKNOWN_BOUNDARY_NODE", f"The {role} references a missing node.", node=node_id)
+
     incoming = defaultdict(list)
+    declared_connections = defaultdict(list)
     adjacent = {node_id: set() for node_id in nodes}
     degree = dict.fromkeys(nodes, 0)
     touched = set()
@@ -92,8 +107,7 @@ def validate_workflow(workflow: Workflow, registry: BlockRegistry) -> Validation
         if output is None or input_port is None:
             continue
         incoming[(target, edge.target_port)].append(index)
-        for code, message in contract_errors(output, input_port):
-            report(code, message, node=target, edge=index, port=edge.target_port)
+        declared_connections[target].append((index, edge))
 
     for node_id, spec in specs.items():
         for name, port in spec.definition.inputs.items():
@@ -116,6 +130,24 @@ def validate_workflow(workflow: Workflow, registry: BlockRegistry) -> Validation
                 queue.append(target)
     if len(order) != len(nodes):
         report("CYCLE", "Workflow contains a cycle; only directed acyclic graphs are supported.")
+
+    effective_outputs = {}
+    for node_id in order + [node_id for node_id, count in degree.items() if count]:
+        if node_id not in specs:
+            continue
+        spec = specs[node_id]
+        effective_inputs = defaultdict(list)
+        for index, edge in declared_connections[node_id]:
+            source_spec = specs[edge.source_node_id]
+            output = effective_outputs.get(edge.source_node_id, source_spec.definition.outputs)[edge.source_port]
+            input_port = spec.definition.inputs[edge.target_port]
+            errors = contract_errors(output, input_port)
+            for code, message in errors:
+                report(code, message, node=node_id, edge=index, port=edge.target_port)
+            if not errors:
+                effective_inputs[edge.target_port].append(output)
+        if spec.resolve_outputs is not None and node_id in configs:
+            effective_outputs[node_id] = spec.resolve_outputs(configs[node_id], effective_inputs)
 
     report("STATIC_ONLY", "Only declared contracts were checked. Dataset schema, actual outputs and execution are not validated.", severity="info")
     valid = not any(item.severity == "error" for item in diagnostics)

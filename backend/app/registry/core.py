@@ -1,7 +1,8 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from ..domain import BlockDefinition, ContractModel, Port
+from ._runtime import EXECUTABLE_TYPES
 
 
 class EmptyConfig(ContractModel):
@@ -12,6 +13,7 @@ class EmptyConfig(ContractModel):
 class BlockSpec:
     definition: BlockDefinition
     config_model: type[ContractModel]
+    resolve_outputs: Callable[[ContractModel, dict[str, list[Port]]], dict[str, Port]] | None = None
 
 
 def block_spec(
@@ -23,6 +25,7 @@ def block_spec(
     *,
     inputs: dict[str, Port] | None = None,
     outputs: dict[str, Port] | None = None,
+    resolve_outputs: Callable[[ContractModel, dict[str, list[Port]]], dict[str, Port]] | None = None,
 ) -> BlockSpec:
     definition = BlockDefinition(
         type=block_type,
@@ -32,8 +35,10 @@ def block_spec(
         configSchema=config.model_json_schema(),
         inputs=inputs or {},
         outputs=outputs or {},
+        dynamicOutputs=resolve_outputs is not None,
+        executionSupported=block_type in EXECUTABLE_TYPES,
     )
-    return BlockSpec(definition, config)
+    return BlockSpec(definition, config, resolve_outputs)
 
 
 class BlockRegistry:

@@ -1,7 +1,7 @@
 # NotEnoughFeatures — project foundations
 
 Status: living architecture brief  
-Last updated: 2026-11-01
+Last updated: 2026-12-07
 
 This document is the compact source of truth for architecture and product decisions.
 It is intended for the developer, future contributors, and new Codex chats.
@@ -159,6 +159,9 @@ For the MVP, an edge represents a data dependency only.
 
 - A single-valued input accepts at most one incoming edge.
 - A collection input may accept multiple values, as declared by its port contract.
+- For an explicitly ordered collection input, relative order comes from the
+  workflow edges targeting that port in the saved document. Canvas positions
+  do not change this order.
 - Lists are data values or collection ports, not arbitrary arrays stored on edges.
 - Conditions should be modeled later through explicit switch/filter/gate blocks.
 - Arbitrary executable conditions on edges are deferred because they complicate
@@ -447,15 +450,18 @@ Managed copying should be opt-in.
 
 ### Accepted principle
 
-SQLite metadata is the source of truth. Do not make human-readable directory names such
+Local PostgreSQL is the source of truth for workflow metadata and saved versions.
+Do not make human-readable directory names such
 as `Experiment1/Trial2` the primary database because renames, concurrency, partial writes,
 and migrations become fragile.
 
-Use stable IDs internally. A possible runtime layout is:
+Use stable IDs internally. The Compose deployment keeps PostgreSQL data in a named
+volume. Large datasets, model weights, artifacts, and execution logs belong in local
+file storage. PostgreSQL can store their references and metadata as execution is
+implemented. A possible runtime file layout is:
 
 ```text
 .nef/
-├── metadata.db
 ├── artifacts/
 │   └── <content-hash>/...
 ├── logs/
@@ -470,6 +476,47 @@ ProjectName/ExperimentName/TrialName/...
 ```
 
 but that is an export/view, not internal identity.
+
+`workflow_drafts` stores the latest editable document per workflow UUID, including
+incomplete graphs. The editor saves after a short pause in editing. `workflows` and
+`workflow_versions` store numbered JSONB snapshots. Starting an experiment saves or
+reuses the current snapshot and creates an `experiment_runs` record in the same
+transaction. Runs keep their snapshot reference, timestamps, status, and trial counts.
+A workflow with a recorded run cannot be deleted through the local workflow API.
+The history supports removing finished runs, including their reports and exported
+files, before removing a referenced local workflow. Clearing just the journal
+removes the log entries and preserves measurements and exports. Draft deletion
+does not affect workflow versions. Cloud deletion is scoped to the signed-in owner
+and removes the published workflow and its versions.
+
+Local schema changes use Alembic. Revision `0001_workflows` creates the initial
+schema and adopts matching tables from the pre-Alembic prototype.
+`0002_drafts_and_runs` adds drafts and runs. `0003_run_failure` adds a distinct
+failure status. Startup applies pending local revisions before enabling storage endpoints.
+
+**Optional cloud library.** The editor signs users in through Supabase Auth and
+lets them publish, list and open their workflow versions. Supabase PostgreSQL stores
+the published documents and immutable versions. The server verifies Supabase Auth
+access tokens before assigning ownership. Row-level policies also scope the
+private schema to that owner. Local PostgreSQL remains the working store.
+The stack opens no cloud connection when `NEF_SUPABASE_URL` is unset.
+Local configuration is loaded through Pydantic Settings from the root ignored
+`.env`. The shared `docker-compose.yml` passes cloud runtime credentials only
+to the backend and publishes the local PostgreSQL port on loopback for DBeaver.
+Cloud schema setup uses separate administrator credentials on the host.
+
+**Open — automatic synchronization.** Decide how devices share drafts, carry
+portable dataset references, and recover from conflicts. Explicit publication
+checks the expected cloud revision and returns a conflict to the caller. It
+does not upload local datasets, credentials, weights, or execution logs.
+
+The first executor stores progress, effective fit seeds, metrics, and logs in a
+local report keyed by run UUID. CSV outputs and uploaded CSV inputs share the
+backend's local runtime volume. PostgreSQL records the run and its workflow version.
+The browser keeps history entries and retrieves real run reports from the backend.
+Run events include timestamps, execution duration, input and output dataset shapes,
+column types, and missing counts for selected columns. Failure traces preserve
+Python frames and exception types without capturing local variables.
 
 ## 14. Application form and stack
 
@@ -540,7 +587,7 @@ NotEnoughFeatures/
 │   └── diagrams/
 ├── tests/
 │   └── fixtures/              # cross-service workflow JSON fixtures
-├── compose.yaml
+├── docker-compose.yml
 └── README.md
 ```
 
@@ -595,7 +642,7 @@ is the core proof of the first two weeks.
   a separate block.
 - Exact type/capability vocabulary and matching rules.
 - Whether initial development uses upload-only datasets or Docker directory mounts too.
-- SQLite schema and artifact-store interface.
+- Runtime PostgreSQL schema for experiments and the artifact-store interface.
 - Whether the first implementation uses polling or SSE.
 - Exact retry classification and configurable upper limits.
 - Whether workflow configuration schemas are shared with the frontend as JSON Schema or
@@ -643,3 +690,94 @@ The existing Open decisions remain Open. The next compiler slice should establis
 reviewable preview for 5 folds × 2 models = 10 trials, including immutable snapshot/plan
 identity and invalidation on edits. The validation endpoint does not implement the
 complete **Validate and Preview** action yet.
+
+### Editor and execution
+
+The editor groups implementations by purpose in its block library. A node still
+serializes the concrete block type and version. Switching between implementations
+with the same ports preserves the node ID and its edges. Multiple sources on a
+collection input remain separate node instances.
+
+The editor keeps up to 50 history entries in browser storage. Their workflows can
+be reopened and their run reports compared side by side. Reports are read from
+the local backend. Pre-execution demo logs retain a legacy label.
+
+The Table block shows actual rows and passes its dataset
+inputs through. The Select Target block sets target metadata on its outgoing branch.
+An explicit downstream Select Target replaces the earlier selection for that branch.
+Rows and types are changed through explicit preparation blocks. This keeps changes in
+the reviewed graph and leaves the source table intact.
+Category conversion produces a pandas categorical column. Ordered categories
+require an explicit level order and reject unlisted values. The binary classifier
+accepts a categorical target. Feature columns must be numeric or selected for
+One-hot encoding. Select Columns can retain or exclude an explicit list.
+
+Recommendation for later manual corrections: store cell edits as a separate patch
+step tied to the source dataset fingerprint and stable row identifiers. Show the patch
+in the table for review and include it in the workflow snapshot. Fit-dependent
+preprocessing, such as imputation fitted from data, must learn parameters on the
+training partition and apply them to the corresponding held-out partition.
+The One-hot encoding block marks selected feature columns on the dataset branch
+before splitting. Fit learns the vocabulary per training partition and applies it
+to the held-out rows. Unseen categories produce zeros in that feature's indicator
+columns. Table previews and CSV exports before training show the source columns.
+
+Fit and Predict can run separately or together. A fitted classifier travels with
+its held-out fold. Logistic regression and k-nearest neighbors scale features using
+statistics fitted on the training partition. Prediction on a separate inference
+dataset and durable model artifacts remain future work. File export writes the
+processed dataset. Selecting a file uploads a managed copy and stores its reference
+in the workflow; cloud publication keeps the reference.
+
+The browser prototype imports declarative JSON block manifests. Imported nodes keep
+named port contracts and scalar configuration fields in workflow snapshots. Imported
+code is never executed. A referenced block still needs a registered backend executor
+before it can run.
+
+AI evaluation sends the configured prompts and connected metrics from the backend
+via the provider's chat API. The run journal records the returned text.
+Ollama uses an already registered model and the backend's configured endpoint.
+The Ollama block controls the runtime context window per request.
+OpenAI uses the backend's `OPENAI_API_KEY` and configured endpoint.
+
+The System Prompt block emits text for the chat system role. Markdown import
+embeds the text in the workflow snapshot. Chat Completions uses the connected
+prompts in the order configured on its input and joins them into one system
+message with blank lines between them. The inline prompt is used only when there
+are no connected System Prompt blocks. Connection nodes such as Ollama and OpenAI
+configure the client. The ordered input belongs to the block that sends messages.
+
+Regression and clustering metrics keep distinct port contracts. Their example
+sources fit Ridge on Diabetes and K-means on Iris, respectively. General regression
+and clustering workflow authoring remains outside the classification MVP.
+
+The editor can save explicit start and finish node IDs. Older workflows infer
+these points from the participating graph. An empty explicit list is preserved so
+validation can report missing points. Explicit finishes scope the run to their
+upstream dependencies. An explicit start must reach a selected finish, and a finish
+must be reachable from at least one start. Required upstream dependencies still run
+in dependency order, including those upstream of an explicit start.
+
+### Backend block catalog
+
+The backend now declares the browser's built-in blocks via the Python registry,
+with Pydantic configuration schemas and named typed ports. Generic consumers
+such as Table and AI evaluation declare an explicit list of acceptable base
+types. Tabular passthrough blocks forward only guarantees supported by their
+connected inputs and operation. A display-only Table does not produce a dataset.
+The editor loads built-in port contracts from `GET /api/blocks` and uses them
+for port labels, collection styling, and connection hints. The catalog flags
+blocks with dynamic outputs so the editor can defer those guarantees to review.
+The registry advertises execution support for the implemented blocks. Importing
+a workflow document does not register its plugin manifests for execution.
+
+### Browser API connection
+
+Nginx proxies same-origin API calls to FastAPI. The editor debounces draft writes.
+The Review action submits a workflow snapshot for static validation of participating
+blocks and edges. The backend issues a short-lived, single-use token bound to the
+snapshot digest. Confirming a launch consumes the token and returns a run ID.
+The backend runs the reviewed graph and the editor polls its report. Stop cancels
+an in-flight chat request or takes effect at the next local operation boundary.
+Confusion matrices sum the per-fold counts and selected classification scores
+are averaged across held-out folds and repetitions of each model.

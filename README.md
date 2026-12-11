@@ -1,12 +1,100 @@
 # NotEnoughFeatures
 
 Local-first visual AI/ML experiment workflows. Architecture and terminology live in
-[the project foundations](docs/PROJECT_FOUNDATIONS.md).
+[the project foundations](docs/PROJECT_FOUNDATIONS.md). See the
+[backend architecture](backend/ARCHITECTURY.md) and
+[frontend architecture](frontend/ARCHITECTURY.md) for the current implementation.
 
-The first implemented slice is **workflow authoring and static contract validation**.
-It includes an editable classification golden path, a block catalog with JSON Schema
-configuration forms, and structured diagnostics for a future React/TypeScript canvas.
-Blocks do not load data, train models, or produce metrics yet.
+The application includes workflow authoring, static contract validation, local
+scikit-learn execution and AI evaluation through Ollama or OpenAI.
+
+## Run the local stack
+
+Start Docker Desktop and run from the repository root:
+
+```powershell
+docker compose up --build --wait
+```
+
+- [Frontend](http://127.0.0.1:5173/)
+- [Backend API and Swagger UI](http://127.0.0.1:8000/docs)
+
+The stack is defined in `docker-compose.yml`. Nginx serves the frontend and
+proxies same-origin `/api/` requests to FastAPI. The backend reaches PostgreSQL
+over a separate Docker network. DBeaver can connect to PostgreSQL at
+`127.0.0.1:5433` using the `POSTGRES_DB`, `POSTGRES_USER` and
+`POSTGRES_PASSWORD` settings. Set `POSTGRES_HOST_PORT` in `.env` to change the
+published port. The `postgres_data` named volume keeps records across container
+restarts and `docker compose down`.
+
+The editor autosaves drafts locally. Review validates a snapshot and shows the
+trial count. A single-use review token starts backend execution of that version.
+The editor polls for logs, metrics and export links. Uploaded CSV files, run
+reports and CSV exports are stored in the `runtime_data` named volume.
+
+The AI example uses `nemotron-3.5:latest` from the host's Ollama. Docker Desktop
+connects via `host.docker.internal`. Set `NEF_OLLAMA_URL` in `.env` for another
+endpoint and enter the installed model's exact name in the graph. The Ollama
+block defaults to a 2,048-token context window. OpenAI calls require an
+`OPENAI_API_KEY` in the backend environment.
+
+## Run the frontend separately
+
+From the repository root:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open the address printed by Vite. Server-side validation, execution and storage
+require a running backend. Vite proxies `/api` to `http://127.0.0.1:8000` by
+default. Set `NEF_DEV_BACKEND_URL` to use another upstream. Run
+`npm run build` inside `frontend/` to type-check and build the frontend.
+
+## Local configuration
+
+Defaults are for local development. Use the keys in [.env.example](.env.example)
+in a local `.env` file to override the ports or PostgreSQL initialization settings.
+If port 5173 is occupied by a running Vite instance, choose another `FRONTEND_PORT`.
+PostgreSQL reads its initialization settings when the volume is first created.
+
+The backend applies Alembic migrations during startup. The first revision creates
+the two workflow tables on a fresh PostgreSQL database. On an existing volume,
+it checks the legacy schema and records the revision without replacing the tables.
+To inspect the active revision:
+
+```powershell
+docker compose exec backend python -m alembic current
+```
+
+For manual development commands outside Docker, configure the local PostgreSQL DSN
+and run `python -m alembic -c backend/alembic.ini upgrade head` from the repository root.
+The initial downgrade drops both workflow tables.
+
+## Saved workflows
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/workflows` | Create a workflow from a document, including revision 1 |
+| `GET /api/workflows` | List summaries with `limit` and `offset` |
+| `GET /api/workflows/{id}` | Read the current workflow document |
+| `PUT /api/workflows/{id}` | Replace the document and save a new revision if it changed |
+| `DELETE /api/workflows/{id}` | Delete the workflow and its versions once no saved runs reference them |
+| `GET /api/workflows/{id}/versions` | List version summaries |
+| `GET /api/workflows/{id}/versions/{revision}` | Read a previous snapshot |
+
+Use the document from `GET /api/workflows/golden-path` as a starting point for
+`POST`. For another workflow, assign a new UUID to its `id`. The current document
+in a saved response is in the `workflow` field. Use that document as the `PUT`
+body and keep the same UUID in the body and URL. Saving a draft and validating it
+are separate operations.
+
+Local PostgreSQL holds workflow metadata and versioned graph documents. An opt-in
+Supabase integration supports explicit publication and reading of user-owned snapshots
+with verified access tokens. The stack runs locally when `NEF_SUPABASE_URL` is unset.
+See [Supabase setup](docs/SUPABASE.md).
 
 ## Run the Workflow API
 
@@ -19,8 +107,9 @@ backend/.venv/Scripts/python.exe -m uvicorn backend.app.main:app --reload
 ```
 
 Open [interactive API docs](http://127.0.0.1:8000/docs) to load the golden path and
-submit it to validation. The Workflow API is independent of the older PDF experiment
-in `backend/main.py`; PDF dependencies are not needed for this milestone.
+submit it to validation. To use persistence without Compose, set
+`NEF_DATABASE_URL` to a PostgreSQL DSN before starting Uvicorn. Without local DB
+settings, the catalog and validation endpoints work and CRUD returns HTTP 503.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -40,17 +129,21 @@ Try it from PowerShell while the server is running:
 $workflow = Invoke-RestMethod http://127.0.0.1:8000/api/workflows/golden-path
 $body = $workflow | ConvertTo-Json -Depth 30
 Invoke-RestMethod http://127.0.0.1:8000/api/workflows/validate -Method Post -ContentType application/json -Body $body
-# Save and restore the same document locally; there is no backend persistence yet.
-$body | Set-Content -LiteralPath workflow.json -Encoding utf8
+# Save a copy in PostgreSQL.
+$workflow.id = [guid]::NewGuid().ToString()
+$saved = Invoke-RestMethod http://127.0.0.1:8000/api/workflows -Method Post `
+  -ContentType application/json -Body ($workflow | ConvertTo-Json -Depth 30)
+$saved.workflow
 ```
 
 The checked-in [workflow JSON](tests/fixtures/classification.json) is the same example.
 Positions and labels round-trip with stable UUIDs. Canvas edits preserve an existing
 node ID; newly created nodes must receive fresh UUIDs.
 
-## Contract rules in this prototype
+## Contract rules
 
-- Base types match exactly. No implicit conversion or block-pair compatibility matrix.
+- Base types match exactly unless the consumer declares allowed input types.
+  No implicit conversion or block-pair compatibility matrix.
 - Required input ports must be connected. Single inputs accept at most one edge.
 - Collection inputs aggregate single values or collection outputs of the same base
   type; collection outputs cannot feed single inputs. Nested collections are not implied.
@@ -61,9 +154,9 @@ node ID; newly created nodes must receive fresh UUIDs.
 - Block type/version, configuration, named port direction, edge references, duplicate
   IDs/connections and DAG structure are checked. Isolated nodes produce warnings.
 
-See [prototype recommendations and boundaries](docs/PROJECT_FOUNDATIONS.md#19-workflow-contract-prototype-2026-11-01)
-for the open design choices exercised by this slice. The response is not an ExecutionPlan;
-trial expansion, immutable preview, execution and runtime output validation follow later.
+The static validation endpoint checks the document and its contracts.
+The separate experiment preview returns a trial count and a single-use token
+for the reviewed snapshot. Confirming the run executes that snapshot on the server.
 
 ## Tests
 
@@ -72,5 +165,6 @@ backend/.venv/Scripts/python.exe -m unittest discover -s backend/tests -v
 ```
 
 Tests cover the saved golden path, JSON round-trip, invalid graphs/configurations,
-capability and cardinality rules, and the HTTP API. No ML packages or external services
-are required.
+capability and cardinality rules, the HTTP API, and preprocessing with pandas and
+scikit-learn. Use the backend dependencies above. The tests do not require external
+services. The root `tests/fixtures/` contains the reference workflow JSON.
