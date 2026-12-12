@@ -390,7 +390,18 @@ export function Review({ plan, focus, launch, retry, approved, stage, apiError }
     {apiError && <p className="error" role="alert">{apiError}</p>}
     {plan.issues.length === 0 && <>
       {approved && <div className="success"><Check size={17}/>Сервер подтвердил схему</div>}
-      <div className="total">{plan.total} <span>испытаний</span></div>
+      {approved && <div className="plan-summary">
+        <div className="total">{plan.total} <span>новых испытаний</span></div>
+        {plan.source && <small>Источник данных · {plan.source}</small>}
+        {plan.execute && <details open={plan.execute.length <= 8}>
+          <summary>Выполнятся · {plan.execute.length}</summary>
+          <p>{plan.execute.map(node => node.data.label).join(' → ') || 'Все результаты уже сохранены'}</p>
+        </details>}
+        {!!plan.reused?.length && <details className="from-cache" open>
+          <summary>Из прошлого запуска · {plan.reused.length}</summary>
+          <p>{plan.reused.map(node => node.data.label).join(', ')}</p>
+        </details>}
+      </div>}
     </>}
     {[...plan.issues, ...plan.warnings].map((issue, i) => (
       <button className={'issue ' + (i < plan.issues.length ? 'error' : '')} key={i}

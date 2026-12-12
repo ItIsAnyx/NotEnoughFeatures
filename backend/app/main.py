@@ -11,7 +11,7 @@ from .db.cloud import create_cloud_engine
 from .db.connection import local_database_url, postgres_engine
 from .db.migrations import upgrade_local_database
 from .db.models import ExperimentRecord
-from .endpoints import blocks, cloud_workflows, datasets, drafts, experiments, health, workflow_storage, workflows
+from .endpoints import blocks, cloud_workflows, datasets, experiments, health, workflow_storage, workflows
 from .execution import Executor
 from .registry import builtin_registry
 from .run_review import ReviewTickets
@@ -57,7 +57,6 @@ app.state.reviews = ReviewTickets()
 app.include_router(blocks.router)
 app.include_router(workflows.router)
 app.include_router(workflow_storage.router)
-app.include_router(drafts.router)
 app.include_router(datasets.router)
 app.include_router(experiments.router)
 app.include_router(health.router)

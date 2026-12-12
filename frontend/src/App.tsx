@@ -1,30 +1,30 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import {
   ReactFlow, ReactFlowProvider, useReactFlow, useUpdateNodeInternals, Handle, Position, BaseEdge, EdgeLabelRenderer, getBezierPath,
   applyNodeChanges, type NodeProps, type EdgeProps, type Edge, type Connection, type NodeChange, type OnConnectStartParams,
 } from '@xyflow/react';
 import {
   Activity, BookOpen, Check, ChevronDown, ChevronRight, CircleCheck, CircleMinus, Cloud, Database, Download, FilePlus2, Flag, FolderOpen, Hand, History, Home, Info, LayoutTemplate,
-  Link2, MousePointer2, Pencil, Play, Plus, Redo2, Square, Trash2, Undo2,
+  CircleAlert, Link2, MousePointer2, Pencil, Play, Plus, Redo2, Save, Square, Trash2, Undo2,
 } from 'lucide-react';
 import { Glyph, Logo } from './Glyph';
-import { blockPorts, caption, catalog, connectionError, example, fieldError, makeBlock, parseGraph, portTypes,
+import { blockPorts, caption, catalog, connectionError, connectionIndex, example, fieldError, makeBlock, parseGraph, portTypes,
   registerPlugin, reorderInput, serialize, updateServerPorts, wire, workflowExamples,
   type Block, type Graph, type Kind, type ServerBlockPorts } from './graph';
 import { EdgeInspector, Heading, Inspector, Library, NodeConnections, RunLog, Review, TableView, Viewer } from './Panels';
 import { completedTrials, preview, workflowUsage, type Plan, type Run } from './experiment';
-import { downloadWorkflow, historyLimit, readRunHistory, RunHistory, RunWindow, writeRunHistory, type RunRecord } from './RunHistory';
+import { downloadWorkflow, readRunHistory, RunHistory, RunWindow, writeRunHistory, type RunRecord } from './RunHistory';
 import { PublicPages } from './Pages';
 import { cableLabel, nodeObstacles, routeCable } from './edgeRouting';
-import { GraphDisplay, maxZoom, minZoom, readDisplay, Zoom } from './CanvasTools';
+import { CanvasTooltip, GraphDisplay, maxZoom, minZoom, readDisplay, RunOptions, Zoom } from './CanvasTools';
 import { deleteRun, getRun, getRunWorkflow, listRuns, requestJson, reviewWorkflow, startWorkflow, stopWorkflow, uploadCsv, WorkflowApiError } from './api';
 import { WorkflowLibrary, type CloudRevision, type CloudSession, type LibraryTab } from './WorkflowLibrary';
-import { useDraft } from './useDraft';
+import { useAutosave } from './useAutosave';
 
 type Panel = 'library' | 'inspector' | 'connection' | 'nodeLinks' | 'preview' | null;
 type DisplayNode = Block & { data: Block['data'] & {
   state?: string; start?: boolean; finish?: boolean; unused?: boolean; hideCaption?: boolean; hideMarkers?: boolean;
-  ports: ReturnType<typeof blockPorts>; portHints?: Set<string>;
+  ports: ReturnType<typeof blockPorts>; portHints?: Set<string>; linking?: boolean; cached?: boolean; error?: string;
 } };
 type DisplayEdge = Edge<{
   running: boolean; ports: string; select?: () => void; hideCaption: boolean; obstacles: ReturnType<typeof nodeObstacles>;
@@ -35,22 +35,27 @@ function Tile({ id, data, selected }: NodeProps<DisplayNode>) {
   const { inputs, outputs } = data.ports;
   const updatePorts = useUpdateNodeInternals();
   useEffect(() => updatePorts(id), [id, inputs, outputs, updatePorts]);
-  return <div className={['tile', selected ? 'selected' : '', data.state, data.unused ? 'unused' : ''].join(' ')}
+  const match = data.linking ? data.portHints?.size ? 'link-match' : 'link-dim' : '';
+  return <div className={['tile', selected ? 'selected' : '', data.state, data.unused ? 'unused' : '', match].join(' ')}
     style={{ '--tint': def.color } as CSSProperties}>
     <Glyph kind={data.kind}/>
     {!data.hideMarkers && (data.start || data.finish || data.unused) && <div className="tile-markers">
-      {data.start && <span className="tile-marker start-marker" title="Старт" aria-label="Старт"><Play size={11} fill="currentColor"/></span>}
-      {data.finish && <span className="tile-marker finish-marker" title="Финиш" aria-label="Финиш"><Flag size={12}/></span>}
-      {data.unused && <span className="tile-marker" title="Вне запуска" aria-label="Вне запуска"><CircleMinus size={11}/></span>}
+      {data.start && <span className="tile-marker start-marker" data-tip="Старт" aria-label="Старт"><Play size={11} fill="currentColor"/></span>}
+      {data.finish && <span className="tile-marker finish-marker" data-tip="Финиш" aria-label="Финиш"><Flag size={12}/></span>}
+      {data.unused && <span className="tile-marker" data-tip="Вне запуска" aria-label="Вне запуска"><CircleMinus size={11}/></span>}
     </div>}
-    {data.state === 'complete' && <span className="check"><Check size={12} strokeWidth={3}/></span>}
+    {data.state === 'complete' && <span className="check" data-tip="Успешно в последнем запуске"><Check size={12} strokeWidth={3}/></span>}
+    {data.state === 'failed' && <span className="check failure" tabIndex={0} data-tip={data.error || 'Ошибка выполнения'} aria-label="Ошибка выполнения"><CircleAlert size={16}/></span>}
+    {(data.state === 'reused' || (!data.state && data.cached && !data.hideMarkers)) &&
+      <span className="check restored" data-tip={data.state === 'reused' ? 'Восстановлено из прошлого запуска' : 'Потребуется сохранённый результат'}
+        aria-label="Из прошлого запуска"><History size={13}/></span>}
     {[inputs, outputs].map((ports, i) => ports.map((port, j) => {
       const direction = i ? 'source' : 'target';
       const arity = port.many ? (i ? 'коллекция' : 'несколько связей') : 'один элемент';
       const info = [i ? 'Выход' : 'Вход', port.label, portTypes(port), arity,
         port.optional ? 'необязательный' : 'обязательный', ...(port.ordered ? ['упорядоченный'] : [])].join(' · ');
       const hint = data.portHints?.has(direction + ':' + port.name);
-      return <Handle key={direction + port.name} id={port.name} title={info} aria-label={info}
+      return <Handle key={direction + port.name} id={port.name} data-tip={info} aria-label={info}
         className={['tile-port', port.many ? 'collection' : '', hint ? 'port-match' : '',
           data.portHints && !hint ? 'port-muted' : ''].join(' ')}
         type={direction} position={i ? Position.Right : Position.Left}
@@ -58,14 +63,16 @@ function Tile({ id, data, selected }: NodeProps<DisplayNode>) {
         <span className="tile-port-label" aria-hidden="true">{port.label}{port.many && <b>×N</b>}</span>
       </Handle>;
     }))}
-    {!data.hideCaption && <div className="tile-label" title={data.label}><strong>{data.label || def.title}</strong>
+    {!data.hideCaption && <div className="tile-label" data-tip={data.label}><strong>{data.label || def.title}</strong>
       <small>{caption(data)}</small></div>}
   </div>;
 }
 
 function Cable(props: EdgeProps<DisplayEdge>) {
-  const route = routeCable({ x: props.sourceX, y: props.sourceY }, { x: props.targetX, y: props.targetY },
-    props.data?.obstacles ?? []);
+  const obstacles = props.data?.obstacles;
+  const route = useMemo(() => routeCable({ x: props.sourceX, y: props.sourceY },
+    { x: props.targetX, y: props.targetY }, obstacles ?? []),
+    [props.sourceX, props.sourceY, props.targetX, props.targetY, obstacles]);
   const [curve, x, y] = getBezierPath({ ...props, curvature: 0.45 });
   const vertical = Math.abs(props.targetY - props.sourceY) > Math.abs(props.targetX - props.sourceX);
   const fallback = vertical ? { a: { x, y: y - 20 }, b: { x, y: y + 20 } } :
@@ -80,7 +87,7 @@ function Cable(props: EdgeProps<DisplayEdge>) {
     {props.data && label && <EdgeLabelRenderer>
       <button className={'edge-caption nodrag nopan' + (props.selected ? ' selected' : '')}
         style={{ maxWidth: label.width, transform: `translate(-50%, -50%) translate(${label.x}px, ${label.y}px)` }}
-        title={props.data.ports} aria-label={'Изменить связь · ' + props.data.ports}
+        data-tip={props.data.ports} aria-label={'Изменить связь · ' + props.data.ports}
         disabled={!props.data.select} onClick={event => {
           event.stopPropagation();
           props.data?.select?.();
@@ -118,8 +125,9 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     (workflowExamples.find(item => item.id === exampleName)?.create ?? example)());
   const liveGraph = useRef(graph);
   liveGraph.current = graph;
-  const [draftEnabled, setDraftEnabled] = useState(false);
-  const { status: draftStatus, flush: flushDraft } = useDraft(graph, draftEnabled);
+  const [autosaveEnabled, setAutosaveEnabled] = useState(false);
+  const { status: autosaveStatus, flush: flushAutosave, switchProject, saveVersion } = useAutosave(graph, autosaveEnabled);
+  const [savingVersion, setSavingVersion] = useState(false);
   const [storageTab, setStorageTab] = useState<LibraryTab>('local');
   const [cloudSession, setCloudSession] = useState<CloudSession | null>(null);
   const [cloudRevisions, setCloudRevisions] = useState<CloudRevision[]>([]);
@@ -136,6 +144,7 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
   const placement = useRef<{ x: number; y: number } | null>(null);
   const [message, setMessage] = useState('');
   const [plan, setPlan] = useState<Plan | null>(null);
+  const [resume, setResume] = useState(false);
   const [approved, setApproved] = useState<{ token: string; workflow: string } | null>(null);
   const [requestStage, setRequestStage] = useState<'review' | 'start' | null>(null);
   const [apiError, setApiError] = useState('');
@@ -157,9 +166,15 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
   const { getNodes, setViewport, viewportInitialized, screenToFlowPosition } = useReactFlow<Block>();
   const selected = graph.nodes.find(n => n.id === active);
   const selectedEdge = graph.edges.find(edge => edge.id === edgeId);
-  const nodesById = new Map(graph.nodes.map(node => [node.id, node]));
-  const candidateGraph = reconnecting.current
-    ? { ...graph, edges: graph.edges.filter(edge => edge.id !== reconnecting.current) } : graph;
+  const usage = useMemo(() => workflowUsage(graph), [graph]);
+  const { byId: nodesById, used, starts, finishes, required } = usage;
+  const startIds = new Set(starts), finishIds = new Set(finishes);
+  const reconnectId = reconnecting.current;
+  const hintIndex = useMemo(() => {
+    if (!linkStart?.nodeId) return;
+    const candidate = reconnectId ? { ...graph, edges: graph.edges.filter(edge => edge.id !== reconnectId) } : graph;
+    return connectionIndex(candidate, linkStart.nodeId, linkStart.handleType === 'source');
+  }, [graph, linkStart, reconnectId]);
   function portHints(node: Block, ports: ReturnType<typeof blockPorts>) {
     if (!linkStart?.nodeId || !linkStart.handleId) return;
     const { nodeId, handleId, handleType } = linkStart;
@@ -173,17 +188,36 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
       const link = fromSource
         ? { source: nodeId, sourceHandle: handleId, target: node.id, targetHandle: port.name }
         : { source: node.id, sourceHandle: port.name, target: nodeId, targetHandle: handleId };
-      if (!connectionError(candidateGraph, link)) hints.add((fromSource ? 'target:' : 'source:') + port.name);
+      if (!connectionError(graph, link, hintIndex)) hints.add((fromSource ? 'target:' : 'source:') + port.name);
     }
     return hints;
   }
-  const { used, starts, finishes } = workflowUsage(graph);
-  const obstacles = nodeObstacles(graph.nodes, !display.hideNodes);
+  const obstacles = useMemo(() => nodeObstacles(graph.nodes, !display.hideNodes), [graph.nodes, display.hideNodes]);
   const run = records.find(record => record.id === runId) ?? null;
   const running = run?.status === 'running';
-  const editingLocked = running || requestStage === 'start';
+  const editingLocked = running || savingVersion || requestStage === 'start';
   const current = running ? run.report.active : null;
   const completed = new Set(run?.report.finished);
+  const reused = new Set(run?.report.reused);
+  const errors = useMemo(() => {
+    const details = new Map<string, string>();
+    for (const id of run?.report.failed ?? []) details.set(id, 'Ошибка выполнения');
+    for (const step of run?.report.steps ?? []) {
+      if (step.level === 'error') for (const id of step.ids) details.set(id, step.detail || step.label);
+    }
+    return details;
+  }, [run?.report]);
+  const previousStatus = useRef<{ id: string; status: Run['status'] } | null>(null);
+  useEffect(() => {
+    const previous = previousStatus.current;
+    previousStatus.current = run ? { id: run.id, status: run.status } : null;
+    if (!run || previous?.id !== run.id || previous.status !== 'running' || run.status === 'running') return;
+    setMessage({ done: 'Успех · сценарий выполнен', failed: 'Выполнение завершилось с ошибкой', stopped: 'Выполнение остановлено' }[run.status]);
+  }, [run?.id, run?.status]);
+  useEffect(() => {
+    if (autosaveStatus === 'error') setMessage('Не удалось сохранить локальную схему');
+  }, [autosaveStatus]);
+  const expectedCache = approved && plan?.reused ? new Set(plan.reused.map(node => node.id)) : required;
   const pendingRuns = records.filter(record => !record.legacy && record.status === 'running').map(record => record.id).join(',');
   const table = graph.nodes.find(n => n.id === tableId);
   const titles = { library: 'Добавить блок', inspector: 'Параметры', connection: 'Связь', nodeLinks: 'Соединить блок', preview: 'План запуска' };
@@ -303,12 +337,14 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
   function invalidate() {
     resetReview();
     setPlan(null);
-    setRunId('');
+    // Keep the last failed or stopped execution visible while correcting the same graph.
+    if (run?.status === 'done') setRunId('');
     if (panel === 'preview') setPanel(null);
   }
 
   function edit(next: Graph, previous = graph) {
     if (editingLocked) return;
+    if (next.id !== graph.id) { setResume(false); setRunId(''); }
     past.current = [...past.current.slice(-49), previous];
     future.current = [];
     invalidate();
@@ -320,7 +356,7 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
       } };
     }
     setGraph(next);
-    setDraftEnabled(true);
+    setAutosaveEnabled(true);
   }
 
   function history(redo: boolean) {
@@ -328,9 +364,10 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     const stack = redo ? future : past;
     const next = stack.current.pop();
     if (!next) return;
+    if (next.id !== graph.id) { setResume(false); setRunId(''); }
     (redo ? past : future).current.push(graph);
     setGraph(next);
-    setDraftEnabled(true);
+    setAutosaveEnabled(true);
     invalidate();
     close();
   }
@@ -415,7 +452,7 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
       if (dragStart.current) {
         invalidate();
         setGraph(next);
-        setDraftEnabled(true);
+        setAutosaveEnabled(true);
       } else edit(next);
     } else setGraph(next);
   }
@@ -484,10 +521,13 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     setPanel('inspector');
   }
 
-  function load(next: Graph) {
+  function load(next: Graph, preserve = true) {
     if (editingLocked) return;
+    switchProject(preserve);
+    setRunId('');
+    setResume(false);
     edit(next);
-    setDraftEnabled(false);
+    setAutosaveEnabled(false);
     setLoadVersion(version => version + 1);
     close();
     setHand(false);
@@ -545,27 +585,47 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     downloadWorkflow(serialize(graph), graph.name);
   }
 
+  async function pinVersion() {
+    if (editingLocked) return;
+    setMenu(false);
+    if (!graph.name.trim()) return setMessage('Укажите название схемы перед сохранением');
+    setSavingVersion(true);
+    try {
+      const result = await saveVersion();
+      setMessage('Сохранена версия ' + result.revision + ' · ' + graph.name);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Не удалось сохранить версию схемы');
+    } finally {
+      setSavingVersion(false);
+    }
+  }
+
   async function review() {
     if (running || apiRequest.current) return;
     close();
-    const localPlan = preview(graph);
+    const localPlan = preview(graph, usage);
     setPlan(localPlan);
     setPanel('preview');
-    if (localPlan.issues.length) return;
+    if (localPlan.issues.length) { setMessage('Проверка выявила ошибки · ' + localPlan.issues.length); return; }
 
     const workflow = serialize(graph);
     const request = new AbortController();
     apiRequest.current = request;
     setRequestStage('review');
     try {
-      const result = await reviewWorkflow(workflow, request.signal);
+      const result = await reviewWorkflow(workflow, request.signal, resume);
       if (apiRequest.current !== request) return;
       const diagnostics = (severity: 'error' | 'warning') => result.diagnostics
         .filter(diagnostic => diagnostic.severity === severity)
         .map(diagnostic => ({ node: diagnostic.nodeId ? nodesById.get(diagnostic.nodeId) : undefined,
           text: [diagnostic.configPath?.join('.') || diagnostic.port, diagnostic.message].filter(Boolean).join(' · ') }));
+      const saved = new Set(result.reused);
+      const ordered = result.topologicalOrder.map(id => nodesById.get(id)!);
       setPlan({ ...localPlan, total: result.totalTrials, issues: diagnostics('error'),
+        source: result.sourceStartedAt ? 'версия ' + result.sourceRevision + ' · ' + new Date(result.sourceStartedAt).toLocaleString('ru') : undefined,
+        execute: ordered.filter(node => !saved.has(node.id)), reused: ordered.filter(node => saved.has(node.id)),
         warnings: [...localPlan.warnings, ...diagnostics('warning')] });
+      if (!result.valid) setMessage('Проверка выявила ошибки · ' + diagnostics('error').length);
       if (result.valid && result.reviewToken) setApproved({ token: result.reviewToken, workflow });
       else if (!diagnostics('error').length) setApiError('Сервер не подтвердил схему.');
     } catch (error) {
@@ -586,18 +646,22 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     setRequestStage('start');
     setApiError('');
     try {
-      const result = await startWorkflow(approved.workflow, approved.token, request.signal);
+      await flushAutosave();
+      if (apiRequest.current !== request) return;
+      const result = await startWorkflow(approved.workflow, approved.token, request.signal, resume);
       if (apiRequest.current !== request) return;
       const startedAt = Date.parse(result.startedAt);
       if (result.mode !== 'server' || !result.id || !Number.isFinite(startedAt) || !result.workflowRevision)
         throw new WorkflowApiError('Сервер вернул неполные данные запуска.');
       const record: RunRecord = {
         id: result.id, name: graph.name, startedAt,
-        workflow: approved.workflow, workflowRevision: result.workflowRevision,
+        workflow: approved.workflow, workflowId: graph.id, workflowRevision: result.workflowRevision,
         totalTrials: result.totalTrials, completedTrials: 0, report: {}, status: 'running',
       };
-      setRecords(previous => [record, ...previous].slice(0, historyLimit));
+      setRecords(previous => [record, ...previous]);
+      setResume(false);
       setRunId(record.id);
+      setMessage('Сценарий запущен');
       close();
     } catch (error) {
       if (apiRequest.current === request) {
@@ -621,7 +685,7 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     }
   }
 
-  function toggleWindow(id: string) {
+  function fetchWindow(id: string) {
     const record = records.find(item => item.id === id);
     if (!opened.includes(id) && record && !record.legacy) {
       if (record.status !== 'running') void getRun(id).then(result => applyRun(id, result))
@@ -631,7 +695,19 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
           setRecords(previous => previous.map(item => item.id === id ? { ...item, workflow } : item)))
           .catch(() => setMessage('Не удалось загрузить сохранённую схему.'));
     }
+  }
+
+  function toggleWindow(id: string) {
+    fetchWindow(id);
     setOpened(previous => previous.includes(id) ? previous.filter(value => value !== id) : [...previous, id]);
+    setWindowOrder(previous => [...previous.filter(value => value !== id), ...(opened.includes(id) ? [] : [id])]);
+  }
+
+  function compareWindows(ids: string[]) {
+    ids.forEach(fetchWindow);
+    setOpened(ids);
+    setWindowOrder(ids);
+    setDialog(null);
   }
 
   async function removeRun(record: RunRecord, logsOnly: boolean) {
@@ -699,9 +775,14 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
           <div className="menu">
             <label>Название схемы<input value={graph.name} disabled={running} maxLength={100}
               onChange={e => edit({ ...graph, name: e.target.value })}/></label>
-            {draftEnabled && <small className="draft-status" role="status">{{ idle: '', saving: 'Сохраняем черновик…',
-              saved: 'Черновик сохранён локально', error: 'Ошибка локального сохранения' }[draftStatus]}</small>}
+            {autosaveEnabled && <small className="autosave-status" role="status">{{ idle: '', saving: 'Сохраняем изменения…',
+              saved: 'Изменения сохранены локально', error: 'Ошибка локального сохранения' }[autosaveStatus]}</small>}
             <button disabled={running} onClick={() => load({ id: crypto.randomUUID(), name: 'Новая схема', nodes: [], edges: [] })}><FilePlus2/>Новая схема</button>
+            <button disabled={editingLocked} onClick={() => void pinVersion()}><Save/>Сохранить версию схемы</button>
+            <button disabled={running} onClick={() => file.current?.click()}><FolderOpen/>Импорт JSON</button>
+            <button onClick={download}><Download/>Скачать JSON</button>
+            <button disabled={editingLocked} onClick={() => showStorage('local')}><Database/>Локальные схемы</button>
+            <button disabled={editingLocked} onClick={() => showStorage('cloud')}><Cloud/>Облачные схемы</button>
             <details className="examples-submenu">
               <summary><LayoutTemplate size={17}/>Примеры схем<ChevronRight size={16} className="submenu-arrow"/></summary>
               <div className="examples-list">
@@ -709,11 +790,6 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
                   onClick={() => load(item.create())}>{item.title}</button>)}
               </div>
             </details>
-            <button disabled={running} onClick={() => file.current?.click()}><FolderOpen/>Импорт JSON</button>
-            <button onClick={download}><Download/>Скачать JSON</button>
-            <button disabled={editingLocked} onClick={() => showStorage('local')}><Database/>Локальные черновики</button>
-            <button disabled={editingLocked} onClick={() => showStorage('saved')}><Database/>Локальные схемы</button>
-            <button disabled={editingLocked} onClick={() => showStorage('cloud')}><Cloud/>Облачные схемы</button>
             <hr/>
             <a data-route href="/"><Home/>Главная</a>
             <a data-route href="/docs"><BookOpen/>Документация</a>
@@ -723,10 +799,15 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
       </div>
       <div className="bar-actions">
         <GraphDisplay options={display} change={setDisplay}/>
-        <button className="secondary review" aria-label="Проверить и показать план" disabled={running || !!requestStage} onClick={review}><CircleCheck/><span>Проверить</span></button>
-        {running ? <button className="primary stop" onClick={stop}>
-          <Square fill="currentColor"/>Остановить</button> :
-          <button className="primary" disabled={!!requestStage} onClick={start}><Play fill="currentColor"/>Запустить</button>}
+        <button className="secondary review" aria-label="Проверить и показать план" disabled={editingLocked || !!requestStage} onClick={review}><CircleCheck/><span>Проверить</span></button>
+        <div className="launch-group">
+          {running ? <button className="primary stop" onClick={stop}>
+            <Square fill="currentColor"/>Остановить</button> :
+            <button className="primary" disabled={savingVersion || !!requestStage} onClick={start}><Play fill="currentColor"/>{resume ? 'Продолжить' : 'Запустить'}</button>}
+          <RunOptions graph={graph} required={required.size} resume={resume} disabled={editingLocked}
+            onBounds={boundaries => edit({ ...graph, boundaries })}
+            onResume={value => { resetReview(); setPlan(null); if (panel === 'preview') setPanel(null); setResume(value); }}/>
+        </div>
       </div>
     </header>
     <input type="file" hidden ref={file} accept=".json,application/json" onChange={e => void openFile(e.currentTarget)}/>
@@ -734,20 +815,24 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     <input type="file" hidden ref={pluginFile} accept=".json,application/json" onChange={event => void importPlugin(event.currentTarget)}/>
     <div className={'canvas retro-surface' + (running ? ' is-running' : '')} ref={canvas}>
       <div className="retro-light" aria-hidden="true"/>
+      <CanvasTooltip/>
       <ReactFlow<DisplayNode>
         nodes={graph.nodes.map(n => {
           const ports = blockPorts(n.data.kind);
-          return { ...n, selected: selection.has(n.id), ariaLabel: n.data.label,
+          const failed = errors.has(n.id);
+          return { ...n, selected: selection.has(n.id), ariaLabel: n.data.label + (failed ? ' · ошибка' : ''),
           data: { ...n.data, ports, portHints: portHints(n, ports),
-            start: starts.includes(n.id), finish: finishes.includes(n.id), unused: !used.has(n),
+            linking: !!linkStart?.handleId && linkStart.nodeId !== n.id, cached: expectedCache.has(n.id),
+            error: errors.get(n.id),
+            start: startIds.has(n.id), finish: finishIds.has(n.id), unused: !used.has(n),
             hideCaption: display.hideNodes, hideMarkers: display.hideMarkers,
-            state: current === n.id ? 'active' : completed.has(n.id) ? 'complete' : '' } };
+            state: failed ? 'failed' : current === n.id ? 'active' : reused.has(n.id) ? 'reused' : completed.has(n.id) ? 'complete' : '' } };
         })}
         edges={graph.edges.map(e => {
           const output = blockPorts(nodesById.get(e.source)!.data.kind).outputs.find(port => port.name === e.sourceHandle);
           const input = blockPorts(nodesById.get(e.target)!.data.kind).inputs.find(port => port.name === e.targetHandle);
           const many = output?.many || input?.many;
-          const state = current === e.target ? 'live' : completed.has(e.target) ? 'passed' : '';
+          const state = current === e.target ? 'live' : reused.has(e.target) ? 'restored-edge' : completed.has(e.target) ? 'passed' : '';
           return { ...e, type: 'cable', selected: edgeId === e.id,
             data: { running: current === e.target, ports: (output?.label ?? e.sourceHandle) + ' → ' + (input?.label ?? e.targetHandle), obstacles,
               hideCaption: display.hideEdges,
@@ -810,7 +895,11 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
       </aside>}
       {!hand && !running && selection.size > 1 && <button className="disconnect" onClick={remove}>
         <Trash2/>Удалить выделенные блоки · {selection.size}</button>}
-      {message && <div role="alert" className="toast" onClick={() => setMessage('')}>{message}</div>}
+      {message && <div role="status" className="toast" onClick={() => setMessage('')}>
+        {message.includes('ошиб') || message.startsWith('Не удалось') ? <CircleAlert/> :
+          /^(Успех|Сохранена|Загружена|CSV загружен)/.test(message) ? <CircleCheck/> : <Info/>}
+        <span>{message}</span>
+      </div>}
       <div className="bottom">
         <Zoom fit={() => fit(240)}/>
         <div className="dock tools">
@@ -873,19 +962,20 @@ function Editor({ exampleName, visible }: { exampleName: string | null; visible:
     </>}
     {visible && dialog === 'log' && <Viewer key="log" title="Журнал запуска" close={() => setDialog(null)} resizable><RunLog run={run}/></Viewer>}
     {visible && dialog === 'history' && <Viewer key="history" title="История запусков" close={() => setDialog(null)}>
-      <RunHistory records={records} opened={opened} toggle={toggleWindow} close={() => setDialog(null)}
+      <RunHistory records={records} workflowId={graph.id} compare={compareWindows} opened={opened} toggle={toggleWindow} close={() => setDialog(null)}
         loading={historyLoading} loadError={historyError} remove={removeRun}/>
     </Viewer>}
     {visible && dialog === 'storage' && <Viewer key="storage" title="Хранилище схем" close={() => setDialog(null)}>
-      <WorkflowLibrary tab={storageTab} graph={graph} session={cloudSession} setSession={setCloudSession} flushDraft={flushDraft}
+      <WorkflowLibrary tab={storageTab} graph={graph} session={cloudSession} setSession={setCloudSession} flushAutosave={flushAutosave}
         onDelete={(tab, id) => {
-          if (tab === 'local' && id === graph.id) setDraftEnabled(false);
+          if (tab === 'local' && id === graph.id) setAutosaveEnabled(false);
           if (tab === 'cloud') setCloudRevisions(previous =>
             previous.filter(item => item.owner !== cloudSession?.owner || item.id !== id));
         }}
         revision={cloudRevisions.find(item => item.owner === cloudSession?.owner && item.id === graph.id) ?? null}
-        setRevision={rememberRevision} open={(next, revision) => {
-          load(next);
+        setRevision={rememberRevision} open={(next, revision, preserve) => {
+          load(next, preserve);
+          setMessage('Загружена схема · ' + (next.name || 'Без названия'));
           if (revision) rememberRevision(revision);
           setDialog(null);
         }}/>

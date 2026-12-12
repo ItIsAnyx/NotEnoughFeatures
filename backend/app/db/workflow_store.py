@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .models import WorkflowRecord, WorkflowVersionRecord
-from .workflow_schemas import SavedVersion, SavedWorkflow, VersionSummary, WorkflowDocument, WorkflowSummary
+from .workflow_schemas import EditableDocument, SavedVersion, SavedWorkflow, VersionSummary, WorkflowSummary
 
 
 class WorkflowStore:
@@ -35,18 +35,18 @@ class WorkflowStore:
         if result is None:
             return None
         record, document = result
-        return self._saved_workflow(record, WorkflowDocument.model_validate(document))
+        return self._saved_workflow(record, EditableDocument.model_validate(document))
 
-    def create(self, document: WorkflowDocument) -> SavedWorkflow:
-        record = WorkflowRecord(id=document.id, name=document.name, revision=1)
+    def create(self, document: EditableDocument, *, editable=False) -> SavedWorkflow:
+        record = WorkflowRecord(id=document.id, name=document.name, revision=1, editable=editable)
         self.session.add(record)
         self.session.flush()
         self._append_version(record, document.model_dump(mode="json", by_alias=True))
         return self._saved_workflow(record, document)
 
-    def save_snapshot(self, document: WorkflowDocument) -> SavedWorkflow:
+    def save_snapshot(self, document: EditableDocument, *, editable=False, preserve=False) -> SavedWorkflow:
         created = self.session.scalar(insert(WorkflowRecord).values(
-            id=document.id, name=document.name, revision=1,
+            id=document.id, name=document.name, revision=1, editable=editable,
         ).on_conflict_do_nothing(index_elements=[WorkflowRecord.id]).returning(WorkflowRecord))
         if created is not None:
             self._append_version(created, document.model_dump(mode="json", by_alias=True))
@@ -55,21 +55,28 @@ class WorkflowStore:
         record = self.find(document.id, lock=True)
         if record is None:
             # A concurrent explicit delete may win after the attempted INSERT.
-            return self.create(document)
-        return self.replace(record, document)
+            return self.create(document, editable=editable)
+        return self.replace(record, document, editable=editable, preserve=preserve)
 
-    def replace(self, record: WorkflowRecord, document: WorkflowDocument) -> SavedWorkflow:
-        previous = self.read(record.id)
+    def replace(self, record: WorkflowRecord, document: EditableDocument, *, editable=False, preserve=False) -> SavedWorkflow:
+        previous = self._find_version(record.id, record.revision)
         if previous is None:
             raise RuntimeError("The workflow points to a missing snapshot")
         payload = document.model_dump(mode="json", by_alias=True)
-        if payload == previous.workflow.model_dump(mode="json", by_alias=True):
-            return previous
+        if payload == previous.document:
+            if record.editable and not editable:
+                record.editable = False
+                record.updated_at = datetime.now(UTC)
+            return self._saved_workflow(record, document)
 
         record.name = document.name
-        record.revision += 1
+        if record.editable and not preserve:
+            previous.document = payload
+        else:
+            record.revision += 1
+            self._append_version(record, payload)
+        record.editable = editable
         record.updated_at = datetime.now(UTC)
-        self._append_version(record, payload)
         self.session.flush()
         return self._saved_workflow(record, document)
 
@@ -88,7 +95,7 @@ class WorkflowStore:
         if record is None:
             return None
         return SavedVersion(id=record.id, revision=record.revision, created_at=record.created_at,
-                            workflow=WorkflowDocument.model_validate(record.document))
+                            workflow=EditableDocument.model_validate(record.document))
 
     def _find_version(self, workflow_id: UUID, revision: int) -> WorkflowVersionRecord | None:
         return self.session.scalar(select(WorkflowVersionRecord).where(
@@ -99,8 +106,8 @@ class WorkflowStore:
         self.session.add(WorkflowVersionRecord(workflow_id=record.id, revision=record.revision, document=payload))
 
     @staticmethod
-    def _saved_workflow(record: WorkflowRecord, document: WorkflowDocument) -> SavedWorkflow:
+    def _saved_workflow(record: WorkflowRecord, document: EditableDocument) -> SavedWorkflow:
         return SavedWorkflow(
-            id=record.id, name=record.name, revision=record.revision,
+            id=record.id, name=record.name, revision=record.revision, editable=record.editable,
             created_at=record.created_at, updated_at=record.updated_at, workflow=document,
         )

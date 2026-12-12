@@ -5,6 +5,7 @@ from json import dumps
 from secrets import token_urlsafe
 from threading import Lock
 from time import monotonic
+from uuid import UUID
 
 from .domain import Diagnostic, ValidationResult, Workflow
 from .registry import BlockRegistry
@@ -28,6 +29,15 @@ def _reachable(start, neighbors):
     return seen
 
 
+def from_explicit_starts(workflow: Workflow) -> set[UUID] | None:
+    if not workflow.boundaries or workflow.boundaries.starts is None:
+        return None
+    outgoing = defaultdict(set)
+    for edge in workflow.edges:
+        outgoing[edge.source_node_id].add(edge.target_node_id)
+    return _reachable(workflow.boundaries.starts, outgoing)
+
+
 def validate_run(workflow: Workflow, registry: BlockRegistry) -> ValidationResult:
     node_ids = {node.id for node in workflow.nodes}
     if len(node_ids) != len(workflow.nodes) or any(
@@ -45,6 +55,8 @@ def validate_run(workflow: Workflow, registry: BlockRegistry) -> ValidationResul
     inferred = {node.id for node in workflow.nodes if node.block_type in FINISH_TYPES or (
         node.block_type == "nef.table" and incoming.get(node.id)
     )}
+    if requested_finishes is None and requested_starts is not None:
+        inferred &= from_explicit_starts(workflow)
     endpoints = set(requested_finishes) if requested_finishes is not None else inferred
     used = _reachable(endpoints & node_ids, incoming)
     finishes = endpoints if requested_finishes is not None else {
@@ -104,8 +116,8 @@ class ReviewTickets:
         self.lifetime = lifetime
         self.capacity = capacity
 
-    def issue(self, workflow: Workflow) -> str:
-        digest = workflow_digest(workflow)
+    def issue(self, workflow: Workflow, context: str = "") -> str:
+        digest = workflow_digest(workflow) + context
         token = token_urlsafe(24)
         with self.lock:
             now = monotonic()
@@ -115,8 +127,8 @@ class ReviewTickets:
             self.pending[token] = Review(digest, now + self.lifetime)
         return token
 
-    def consume(self, token: str, workflow: Workflow) -> bool:
-        digest = workflow_digest(workflow)
+    def consume(self, token: str, workflow: Workflow, context: str = "") -> bool:
+        digest = workflow_digest(workflow) + context
         with self.lock:
             review = self.pending.get(token)
             if review is None or review.expires <= monotonic() or review.digest != digest:

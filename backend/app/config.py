@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     POSTGRES_DB: str = "nef"
 
     NEF_RUNTIME_DIR: Path = Path(".nef-runtime")
+    NEF_MAX_DATASET_VARIANTS: int = Field(default=1024, ge=1)
     NEF_OLLAMA_URL: str = "http://localhost:11434/v1/"
     NEF_OPENAI_URL: str = "https://api.openai.com/v1"
     OPENAI_API_KEY: SecretStr | None = None

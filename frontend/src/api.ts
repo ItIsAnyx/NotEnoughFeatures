@@ -10,6 +10,10 @@ type Diagnostic = {
 };
 
 type ReviewResponse = {
+  topologicalOrder: string[];
+  reused: string[];
+  sourceRevision?: number | null;
+  sourceStartedAt?: string | null;
   valid: boolean;
   diagnostics: Diagnostic[];
   reviewToken: string | null;
@@ -58,13 +62,13 @@ export async function requestJson<T>(path: string, {
   }
 }
 
-export function reviewWorkflow(workflow: string, signal: AbortSignal) {
-  return requestJson<ReviewResponse>('/api/experiments/preview', { method: 'POST', body: workflow, signal });
+export function reviewWorkflow(workflow: string, signal: AbortSignal, resume = false) {
+  return requestJson<ReviewResponse>('/api/experiments/preview?resume=' + resume, { method: 'POST', body: workflow, signal });
 }
 
-export function startWorkflow(workflow: string, reviewToken: string, signal: AbortSignal) {
+export function startWorkflow(workflow: string, reviewToken: string, signal: AbortSignal, resume = false) {
   return requestJson<StartResponse>('/api/experiments/start', {
-    method: 'POST', body: JSON.stringify({ workflow: JSON.parse(workflow), reviewToken }), signal,
+    method: 'POST', body: JSON.stringify({ workflow: JSON.parse(workflow), reviewToken, resume }), signal,
     conflict: 'Проверка устарела. Проверьте схему ещё раз.',
   });
 }

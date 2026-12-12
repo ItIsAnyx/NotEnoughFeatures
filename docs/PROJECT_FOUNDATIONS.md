@@ -477,22 +477,27 @@ ProjectName/ExperimentName/TrialName/...
 
 but that is an export/view, not internal identity.
 
-`workflow_drafts` stores the latest editable document per workflow UUID, including
-incomplete graphs. The editor saves after a short pause in editing. `workflows` and
-`workflow_versions` store numbered JSONB snapshots. Starting an experiment saves or
-reuses the current snapshot and creates an `experiment_runs` record in the same
+The local library groups versions by workflow UUID. The editor autosaves after
+a pause, including incomplete graphs. Only the latest version of a project marked
+`workflows.editable` can change in place. Save Version and launch freeze that
+version. Identical saves reuse the same version. The first subsequent edit
+appends a numbered working version. Editing an older snapshot preserves the
+existing tip. Local versions are JSONB documents in `workflow_versions`.
+Starting an experiment freezes its snapshot and creates an `experiment_runs` record in the same
 transaction. Runs keep their snapshot reference, timestamps, status, and trial counts.
 A workflow with a recorded run cannot be deleted through the local workflow API.
 The history supports removing finished runs, including their reports and exported
 files, before removing a referenced local workflow. Clearing just the journal
-removes the log entries and preserves measurements and exports. Draft deletion
-does not affect workflow versions. Cloud deletion is scoped to the signed-in owner
+removes the log entries and preserves measurements and exports. Bulk deletion reports conflicts per project.
+Cloud deletion is scoped to the signed-in owner
 and removes the published workflow and its versions.
 
 Local schema changes use Alembic. Revision `0001_workflows` creates the initial
 schema and adopts matching tables from the pre-Alembic prototype.
 `0002_drafts_and_runs` adds drafts and runs. `0003_run_failure` adds a distinct
-failure status. Startup applies pending local revisions before enabling storage endpoints.
+failure status. `0004_working_versions` imports distinct drafts into the corresponding
+version histories before removing the draft table. Existing run references remain
+unchanged. Startup applies pending local revisions before enabling storage endpoints.
 
 **Optional cloud library.** The editor signs users in through Supabase Auth and
 lets them publish, list and open their workflow versions. Supabase PostgreSQL stores
@@ -644,7 +649,10 @@ is the core proof of the first two weeks.
 - Whether initial development uses upload-only datasets or Docker directory mounts too.
 - Runtime PostgreSQL schema for experiments and the artifact-store interface.
 - Whether the first implementation uses polling or SSE.
-- Exact retry classification and configurable upper limits.
+- Exact retry classification and configurable upper limits. For the local executor
+  the provisional guard is `NEF_MAX_DATASET_VARIANTS=1024` per block. Preview
+  counts collection entries before materialization to catch repeated fan-out
+  and merge without enumerating paths. The final resource budget remains open.
 - Whether workflow configuration schemas are shared with the frontend as JSON Schema or
   generated from Pydantic models.
 
@@ -698,9 +706,13 @@ serializes the concrete block type and version. Switching between implementation
 with the same ports preserves the node ID and its edges. Multiple sources on a
 collection input remain separate node instances.
 
-The editor keeps up to 50 history entries in browser storage. Their workflows can
-be reopened and their run reports compared side by side. Reports are read from
-the local backend. Pre-execution demo logs retain a legacy label.
+The editor keeps up to 50 history entries in browser storage and loads the full
+history from the local backend on demand. Filtering uses the workflow UUID and
+its revision, not the display name. Multiple runs can be opened side by side or
+deleted together. Deleting a run also removes its checkpoints. Clearing the log
+preserves them. Failed and stopped runs keep their markers and journal visible
+during edits of the same graph until another run or document replaces them.
+Pre-execution demo logs retain a legacy label.
 
 The Table block shows actual rows and passes its dataset
 inputs through. The Select Target block sets target metadata on its outgoing branch.
@@ -754,9 +766,21 @@ and clustering workflow authoring remains outside the classification MVP.
 The editor can save explicit start and finish node IDs. Older workflows infer
 these points from the participating graph. An empty explicit list is preserved so
 validation can report missing points. Explicit finishes scope the run to their
-upstream dependencies. An explicit start must reach a selected finish, and a finish
-must be reachable from at least one start. Required upstream dependencies still run
-in dependency order, including those upstream of an explicit start.
+upstream dependencies. An explicit start narrows inferred finishes to reachable
+branches. Each selected start must reach a finish and each selected finish must
+be reachable from a start. Both endpoints are included. Only blocks on those
+paths execute. Other required inputs must come from matching checkpoints of the
+most recent terminal run of the same local workflow. Missing or stale inputs
+block review instead of implicitly running upstream nodes.
+
+Resume is a per-launch option. It selects the latest failed or stopped local run
+of this workflow. Compatible completed blocks are restored, including independent
+branches. Failed, interrupted, changed and dependent blocks run again within
+the chosen boundaries. A partially completed training block restarts at its first
+trial. Trial counts include only newly scheduled training. Each new run owns its
+own copy of restored outputs and CSV exports. The local runtime signs node outputs
+with a private HMAC key and verifies signatures before deserialization. Neither
+the key nor checkpoints are part of workflow exports or cloud versions.
 
 ### Backend block catalog
 
@@ -773,10 +797,11 @@ a workflow document does not register its plugin manifests for execution.
 
 ### Browser API connection
 
-Nginx proxies same-origin API calls to FastAPI. The editor debounces draft writes.
+Nginx proxies same-origin API calls to FastAPI. The editor debounces working version writes.
 The Review action submits a workflow snapshot for static validation of participating
 blocks and edges. The backend issues a short-lived, single-use token bound to the
-snapshot digest. Confirming a launch consumes the token and returns a run ID.
+snapshot digest, resume mode, source run and checkpoint plan. Confirming a
+launch consumes the token and returns a run ID.
 The backend runs the reviewed graph and the editor polls its report. Stop cancels
 an in-flight chat request or takes effect at the next local operation boundary.
 Confusion matrices sum the per-fold counts and selected classification scores

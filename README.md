@@ -27,7 +27,7 @@ over a separate Docker network. DBeaver can connect to PostgreSQL at
 published port. The `postgres_data` named volume keeps records across container
 restarts and `docker compose down`.
 
-The editor autosaves drafts locally. Review validates a snapshot and shows the
+The editor autosaves the working version locally. Save Version and launch freeze the current revision. Review validates a snapshot and shows the
 trial count. A single-use review token starts backend execution of that version.
 The editor polls for logs, metrics and export links. Uploaded CSV files, run
 reports and CSV exports are stored in the `runtime_data` named volume.
@@ -82,14 +82,18 @@ The initial downgrade drops both workflow tables.
 | `GET /api/workflows/{id}` | Read the current workflow document |
 | `PUT /api/workflows/{id}` | Replace the document and save a new revision if it changed |
 | `DELETE /api/workflows/{id}` | Delete the workflow and its versions once no saved runs reference them |
+| `PUT /api/workflows/{id}/current` | Autosave the working version, creating the project on first edit |
+| `POST /api/workflows/{id}/versions` | Freeze the current document as a numbered snapshot |
 | `GET /api/workflows/{id}/versions` | List version summaries |
 | `GET /api/workflows/{id}/versions/{revision}` | Read a previous snapshot |
 
 Use the document from `GET /api/workflows/golden-path` as a starting point for
 `POST`. For another workflow, assign a new UUID to its `id`. The current document
 in a saved response is in the `workflow` field. Use that document as the `PUT`
-body and keep the same UUID in the body and URL. Saving a draft and validating it
-are separate operations.
+body and keep the same UUID in the body and URL. Saving and validating a workflow are separate operations.
+
+For graphs that repeatedly split and merge dataset branches, the preview checks
+`NEF_MAX_DATASET_VARIANTS` (default 1024 per block) before allocating the collections.
 
 Local PostgreSQL holds workflow metadata and versioned graph documents. An opt-in
 Supabase integration supports explicit publication and reading of user-owned snapshots

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from shutil import rmtree
 from typing import Annotated, Literal
@@ -8,6 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import Field
 from sqlalchemy import select
 
+from ..checkpoints import plan_outputs
 from ..db.models import ExperimentRecord, WorkflowVersionRecord
 from ..db.workflow_schemas import WorkflowDocument
 from ..domain import ContractModel, ValidationResult
@@ -23,10 +25,14 @@ router = APIRouter(prefix="/api/experiments", tags=["Experiments"])
 class PreviewResponse(ValidationResult):
     review_token: str | None = Field(default=None, alias="reviewToken")
     total_trials: int = Field(default=0, alias="totalTrials")
+    reused: list[UUID] = Field(default_factory=list)
+    source_revision: int | None = Field(default=None, alias="sourceRevision")
+    source_started_at: datetime | None = Field(default=None, alias="sourceStartedAt")
 
 
 class StartRequest(ContractModel):
     workflow: WorkflowDocument
+    resume: bool = False
     review_token: str = Field(alias="reviewToken", min_length=1, max_length=128)
 
 
@@ -57,34 +63,64 @@ class ListedRun(RunSummary):
     name: str
 
 
+def prepare(workflow, registry, sessions, resume):
+    validation = validate_run(workflow, registry)
+    result = PreviewResponse(**validation.model_dump())
+    if not result.valid:
+        return result, None
+    plan = plan_outputs(workflow, validation.topological_order, registry)
+    if resume or plan.required:
+        source = None
+        if sessions:
+            with sessions() as session:
+                statuses = ("failed", "stopped") if resume else ("failed", "stopped", "done")
+                source = session.scalar(select(ExperimentRecord).where(
+                    ExperimentRecord.workflow_id == workflow.id, ExperimentRecord.status.in_(statuses)
+                ).order_by(ExperimentRecord.started_at.desc(), ExperimentRecord.id).limit(1))
+                if source:
+                    result.source_revision = source.revision
+                    result.source_started_at = source.started_at
+        errors = plan.resolve(source.id if source else None, read_report(source.id) if source else {}, resume)
+        if errors:
+            result.diagnostics.extend(errors)
+            result.valid = False
+            result.topological_order = []
+            return result, None
+    result.reused = plan.reused
+    result.total_trials = planned_trials(workflow, validation.topological_order, registry, plan.reused, result.diagnostics)
+    if any(item.severity == "error" for item in result.diagnostics):
+        result.valid = False
+        result.topological_order = []
+        return result, None
+    return result, plan
+
+
 @router.post("/preview", response_model=PreviewResponse)
 def preview(workflow: WorkflowDocument, request: Request,
-            registry: Annotated[BlockRegistry, Depends(get_registry)]):
-    validation = validate_run(workflow, registry)
-    token = request.app.state.reviews.issue(workflow) if validation.valid else None
-    total = planned_trials(workflow, validation.topological_order, registry) if token else 0
-    return PreviewResponse(valid=validation.valid, diagnostics=validation.diagnostics,
-                           topological_order=validation.topological_order, review_token=token, total_trials=total)
+            registry: Annotated[BlockRegistry, Depends(get_registry)], resume: bool = False):
+    result, plan = prepare(workflow, registry, request.app.state.local_sessions, resume)
+    if plan:
+        result.review_token = request.app.state.reviews.issue(workflow, plan.context(resume))
+    return result
 
 
 @router.post("/start", response_model=StartResponse, status_code=201)
 async def start(payload: StartRequest, request: Request, store: Store,
                 registry: Annotated[BlockRegistry, Depends(get_registry)]):
-    if not request.app.state.reviews.consume(payload.review_token, payload.workflow):
+    validation, plan = await asyncio.to_thread(prepare, payload.workflow, registry,
+                                               request.app.state.local_sessions, payload.resume)
+    if not plan or not request.app.state.reviews.consume(payload.review_token, payload.workflow, plan.context(payload.resume)):
         raise HTTPException(409, "Review is missing, expired, used, or belongs to a different workflow.")
     run_id, started_at = uuid4(), datetime.now(UTC)
-    validation = validate_run(payload.workflow, registry)
-    if not validation.valid:
-        raise HTTPException(409, "Workflow validation has changed")
-    total = planned_trials(payload.workflow, validation.topological_order, registry)
+    total = validation.total_trials
     with store.session.begin():
-        version = store.save_snapshot(payload.workflow)
+        version = store.save_snapshot(payload.workflow, preserve=True)
         store.session.add(ExperimentRecord(
             id=run_id, workflow_id=version.id, revision=version.revision, status="running",
             total_trials=total, completed_trials=0, started_at=started_at,
         ))
     request.app.state.executor.start(run_id, payload.workflow, validation.topological_order,
-                                     registry, request.app.state.local_sessions)
+                                     registry, request.app.state.local_sessions, plan)
     return StartResponse(id=run_id, started_at=started_at, workflow_revision=version.revision, total_trials=total)
 
 

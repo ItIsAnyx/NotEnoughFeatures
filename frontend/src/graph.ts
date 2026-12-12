@@ -477,9 +477,30 @@ export function caption({ kind, config: c }: Block['data']) {
   }
 }
 
-export function connectionError(graph: Graph, edge: Pick<Edge, 'source' | 'target' | 'sourceHandle' | 'targetHandle'>) {
-  const source = graph.nodes.find(n => n.id === edge.source);
-  const target = graph.nodes.find(n => n.id === edge.target);
+// For a dragged port, every candidate shares one endpoint. Walk its ancestors
+// (or descendants when dragging backwards) once to exclude cycles.
+export function connectionIndex(graph: Graph, origin: string, fromSource: boolean) {
+  const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+  const occupied = new Set<string>(), connections = new Set<string>();
+  const neighbors = new Map<string, string[]>();
+  function add(edge: Edge) {
+    const port = edge.target + ':' + edge.targetHandle;
+    occupied.add(port);
+    connections.add(port + ':' + edge.source + ':' + edge.sourceHandle);
+    const first = fromSource ? edge.target : edge.source;
+    if (!neighbors.has(first)) neighbors.set(first, []);
+    neighbors.get(first)!.push(fromSource ? edge.source : edge.target);
+  }
+  graph.edges.forEach(add);
+  const blocked = new Set([origin]);
+  for (const id of blocked) for (const next of neighbors.get(id) ?? []) blocked.add(next);
+  return { nodes, occupied, connections, blocked, fromSource, add, neighbors };
+}
+
+export function connectionError(graph: Graph, edge: Pick<Edge, 'source' | 'target' | 'sourceHandle' | 'targetHandle'>,
+  index?: ReturnType<typeof connectionIndex>) {
+  const source = index ? index.nodes.get(edge.source) : graph.nodes.find(n => n.id === edge.source);
+  const target = index ? index.nodes.get(edge.target) : graph.nodes.find(n => n.id === edge.target);
   if (!source || !target) return 'В связи указан неизвестный блок';
   const sourcePorts = blockPorts(source.data.kind);
   const output = sourcePorts.outputs.find(p => p.name === edge.sourceHandle);
@@ -503,18 +524,11 @@ export function connectionError(graph: Graph, edge: Pick<Edge, 'source' | 'targe
         return 'Вход «' + input.label + '» требует ' + key + ' = ' + accepted.join(' / ');
     }
   }
-  const existing = graph.edges.filter(e => e.target === edge.target && e.targetHandle === input.name);
-  if (existing.some(e => e.source === edge.source && e.sourceHandle === output.name)) return 'Такая связь уже есть';
-  if (!input.many && existing.length) return 'Вход «' + input.label + '» уже занят';
-  const pending = [target.id];
-  const seen = new Set<string>();
-  while (pending.length) {
-    const id = pending.pop()!;
-    if (id === source.id) return 'Связь создаёт цикл';
-    if (seen.has(id)) continue;
-    seen.add(id);
-    for (const link of graph.edges) if (link.source === id) pending.push(link.target);
-  }
+  const links = index ?? connectionIndex(graph, source.id, true);
+  const port = target.id + ':' + input.name;
+  if (links.connections.has(port + ':' + source.id + ':' + output.name)) return 'Такая связь уже есть';
+  if (!input.many && links.occupied.has(port)) return 'Вход «' + input.label + '» уже занят';
+  if (links.blocked.has(links.fromSource ? target.id : source.id)) return 'Связь создаёт цикл';
 }
 
 export function fieldError(field: Field, value: Value) {
@@ -618,15 +632,17 @@ function parseGraphDocument(doc: any, draft: boolean): Graph {
     doc.plugins.forEach(registerPlugin);
   }
   const legacyTables = new Set<string>();
+  const nodeIds = new Set<string>();
   for (const item of doc.nodes) {
     const legacy = item?.blockType === 'nef.results';
     const kind = legacy ? 'table' : kinds.find(k => catalog[k].type === item?.blockType);
     if (!kind || item.blockVersion !== (pluginDefinitions.get(kind as PluginKind)?.version ?? '1.0.0'))
       throw new Error('Неизвестный блок или версия');
-    if (!uuid(item.id) || graph.nodes.some(n => n.id === item.id)
+    if (!uuid(item.id) || nodeIds.has(item.id)
       || !Number.isFinite(item.position?.x) || !Number.isFinite(item.position.y)
       || (item.label != null && typeof item.label !== 'string') || (item.group != null && typeof item.group !== 'string'))
       throw new Error('Проверьте ID, название и координаты блоков');
+    nodeIds.add(item.id);
     const node = makeBlock(kind, { x: item.position.x, y: item.position.y });
     node.id = item.id;
     const standardLegacyLabel = (legacy && item.label === 'Результаты') ||
@@ -645,18 +661,31 @@ function parseGraphDocument(doc: any, draft: boolean): Graph {
     graph.nodes.push(node);
     if (legacy) legacyTables.add(node.id);
   }
+  // Import checks all edges together. Empty origin defers cycle detection to the single pass below.
+  const index = connectionIndex(graph, '', false);
+  const degree = new Map(graph.nodes.map(node => [node.id, 0]));
   for (const link of doc.edges) {
     const legacy = legacyTables.has(link.targetNodeId) && ['metrics', 'artifacts'].includes(link.targetPort);
     const edge = { id: crypto.randomUUID(), source: link.sourceNodeId, sourceHandle: link.sourcePort,
       target: link.targetNodeId, targetHandle: legacy ? 'data' : link.targetPort };
-    const error = connectionError(graph, edge);
+    const error = connectionError(graph, edge, index);
     if (error) throw new Error(error);
     graph.edges.push(edge);
+    index.add(edge);
+    degree.set(edge.target, degree.get(edge.target)! + 1);
   }
+  const queue = [...nodeIds].filter(id => !degree.get(id));
+  for (const id of queue) {
+    for (const target of index.neighbors.get(id) ?? []) {
+      const count = degree.get(target)! - 1;
+      degree.set(target, count);
+      if (count === 0) queue.push(target);
+    }
+  }
+  if (queue.length !== nodeIds.size) throw new Error('Связь создаёт цикл');
   if (doc.boundaries !== undefined) {
     if (!doc.boundaries || typeof doc.boundaries !== 'object' || Array.isArray(doc.boundaries))
       throw new Error('Проверьте настройки старта и финиша');
-    const nodeIds = new Set(graph.nodes.map(node => node.id));
     const boundaries: Boundaries = {};
     for (const key of ['starts', 'finishes'] as const) {
       const points = doc.boundaries[key];

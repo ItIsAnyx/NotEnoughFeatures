@@ -23,6 +23,7 @@ services:
     environment:
       POSTGRES_HOST: db
       NEF_RUNTIME_DIR: /var/lib/nef
+      NEF_MAX_DATASET_VARIANTS: ${NEF_MAX_DATASET_VARIANTS:-1024}
       NEF_OLLAMA_URL: ${NEF_OLLAMA_URL:-http://host.docker.internal:11434/v1/}
       NEF_OPENAI_URL: ${NEF_OPENAI_URL:-https://api.openai.com/v1}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

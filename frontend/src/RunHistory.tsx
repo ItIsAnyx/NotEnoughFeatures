@@ -51,8 +51,15 @@ const dateFormat = new Intl.DateTimeFormat('ru', {
   day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit',
 });
 
-export function RunHistory({ records, opened, toggle, close, remove, loading, loadError }: {
+function projectId(record: RunRecord) {
+  if (record.workflowId) return record.workflowId;
+  try { return JSON.parse(record.workflow).id; } catch { return undefined; }
+}
+
+export function RunHistory({ records, workflowId, opened, toggle, compare, close, remove, loading, loadError }: {
   records: RunRecord[];
+  workflowId: string;
+  compare: (ids: string[]) => void;
   opened: string[];
   toggle: (id: string) => void;
   close: () => void;
@@ -63,11 +70,44 @@ export function RunHistory({ records, opened, toggle, close, remove, loading, lo
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [currentOnly, setCurrentOnly] = useState(false);
+  const [revision, setRevision] = useState('');
+  const [selected, setSelected] = useState(new Set<string>());
+  const project = records.filter(record => projectId(record) === workflowId);
+  const revisions = [...new Set(project.flatMap(record => record.workflowRevision ? [record.workflowRevision] : []))]
+    .sort((a, b) => b - a);
+  const visible = currentOnly ? project.filter(record => !revision || String(record.workflowRevision) === revision) : records;
+  const chosen = visible.filter(record => selected.has(record.id));
+  const all = !!visible.length && chosen.length === visible.length;
+
+  function filter(current: boolean, version = '') {
+    setCurrentOnly(current);
+    setRevision(version);
+    setSelected(new Set());
+    setNotice('');
+    setError('');
+  }
+
+  async function deleteSelected() {
+    if (busy || !chosen.length || chosen.some(record => record.status === 'running')) return;
+    if (!window.confirm('Удалить выбранные запуски (' + chosen.length + ') вместе с журналами, контрольными точками, метриками и файлами?')) return;
+    setBusy(true);
+    setNotice('');
+    setError('');
+    const failed = new Set<string>();
+    for (const record of chosen) {
+      try { await remove(record, false); } catch { failed.add(record.id); }
+    }
+    setSelected(failed);
+    setBusy(false);
+    setNotice('Удалено запусков · ' + (chosen.length - failed.size));
+    if (failed.size) setError('Не удалось удалить ' + failed.size + '. Эти запуски остались выделенными.');
+  }
 
   async function confirmDelete(record: RunRecord, logsOnly: boolean) {
     if (busy) return;
     const message = logsOnly ? `Очистить журнал запуска «${record.name}»? Метрики и файлы сохранятся.` :
-      `Удалить запуск «${record.name}» вместе с журналом, метриками и выгруженными файлами?`;
+      `Удалить запуск «${record.name}» вместе с журналом, контрольными точками, метриками и файлами?`;
     if (!window.confirm(message)) return;
     setBusy(true);
     setNotice('');
@@ -82,18 +122,53 @@ export function RunHistory({ records, opened, toggle, close, remove, loading, lo
     }
   }
 
-  return <div className="panel-body">
+  return <div className="panel-body history-list">
+    <div className="history-tools">
+      <div className="history-filters">
+        <div className="tabs">
+          <button disabled={busy} aria-pressed={!currentOnly} onClick={() => filter(false)}>Все запуски</button>
+          <button disabled={busy} aria-pressed={currentOnly} onClick={() => filter(true)}>Текущая схема</button>
+        </div>
+        {currentOnly && <select aria-label="Версия схемы" disabled={busy} value={revision}
+          onChange={event => filter(true, event.target.value)}>
+          <option value="">Все версии</option>
+          {revisions.map(value => <option key={value} value={value}>Версия {value}</option>)}
+        </select>}
+      </div>
+      <div className="history-batch">
+        <label><input type="checkbox" checked={all} disabled={busy || loading || !visible.length}
+          ref={box => { if (box) box.indeterminate = chosen.length > 0 && !all; }}
+          onChange={() => setSelected(new Set(all ? [] : visible.map(record => record.id)))}/>
+          {chosen.length ? 'Выбрано ' + chosen.length + ' из ' + visible.length : 'Выбрать все · ' + visible.length}</label>
+        {chosen.length > 0 && <>
+          <button className="primary" disabled={busy || loading} onClick={() => compare(chosen.map(record => record.id))}>Открыть выбранные</button>
+          <button className="danger" disabled={busy || loading || chosen.some(record => record.status === 'running')}
+            onClick={() => void deleteSelected()}><Trash2/>Удалить</button>
+        </>}
+        {!chosen.length && !!opened.length && <button className="secondary" onClick={close}>К сравнению · {opened.length}</button>}
+      </div>
+      {chosen.some(record => record.status === 'running') && <small>Для удаления снимите выделение с активных запусков.</small>}
+    </div>
     {loading && <small role="status">Загружаем историю…</small>}
     {(error || loadError) && <p className="error" role="alert">{error || loadError}</p>}
     {notice && <p role="status">{notice}</p>}
     {!records.length && !loading && <p>История появится после первого запуска.</p>}
-    {records.map(record => <div className="history-row" key={record.id}>
-      <div>
-        <strong>{record.name}</strong>
+    {!!records.length && !visible.length && !loading && <p>По выбранному фильтру запусков нет.</p>}
+    {visible.map(record => <div className={'history-row' + (selected.has(record.id) ? ' picked' : '')} key={record.id}>
+      <label className="history-choice">
+        <input type="checkbox" disabled={busy || loading} checked={selected.has(record.id)}
+          onChange={() => setSelected(previous => {
+            const next = new Set(previous);
+            if (next.has(record.id)) next.delete(record.id);
+            else next.add(record.id);
+            return next;
+          })}/>
+        <span><strong>{record.name}</strong>
+        {record.workflowRevision && <span className="revision-tag">v{record.workflowRevision}</span>}
         <small>{dateFormat.format(record.startedAt)} · {completedTrials(record)}/{record.totalTrials} испытаний
           · {{ running: 'выполняется', done: 'завершён', stopped: 'остановлен', failed: 'ошибка' }[record.status]}
-          {record.legacy && ' · старый демозапуск'}</small>
-      </div>
+          {record.legacy && ' · старый демозапуск'}</small></span>
+      </label>
       <div className="storage-actions">
         <button className="secondary" disabled={busy} aria-pressed={opened.includes(record.id)} onClick={() => toggle(record.id)}>
           {opened.includes(record.id) ? 'Скрыть' : 'Открыть'}
@@ -106,7 +181,6 @@ export function RunHistory({ records, opened, toggle, close, remove, loading, lo
           onClick={() => void confirmDelete(record, false)}><Trash2 size={16}/></button>
       </div>
     </div>)}
-    {!!opened.length && <button className="primary" onClick={close}>К сравнению · {opened.length}</button>}
   </div>;
 }
 
@@ -123,7 +197,7 @@ export function RunWindow({ record, close, load, running, index, level, bringFor
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   const windowRef = useRef<HTMLElement>(null);
   const drag = useRef<{ pointerId: number; x: number; y: number } | null>(null);
-  const title = record.name + ' · ' + dateFormat.format(record.startedAt);
+  const title = record.name + (record.workflowRevision ? ' · v' + record.workflowRevision : '') + ' · ' + dateFormat.format(record.startedAt);
 
   function move(x: number, y: number) {
     const element = windowRef.current!;

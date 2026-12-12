@@ -7,8 +7,8 @@ from pydantic import Field, StringConstraints, model_validator
 from ..domain import ContractModel, Workflow
 
 
-class WorkflowDocument(Workflow):
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+class EditableDocument(Workflow):
+    name: Annotated[str, StringConstraints(max_length=200)]
 
     @model_validator(mode="after")
     def reject_credentials(self):
@@ -29,16 +29,21 @@ class WorkflowDocument(Workflow):
         return self
 
 
+class WorkflowDocument(EditableDocument):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
 class WorkflowSummary(ContractModel):
     id: UUID
     name: str
     revision: int
+    editable: bool
     created_at: datetime = Field(alias="createdAt")
     updated_at: datetime = Field(alias="updatedAt")
 
 
 class SavedWorkflow(WorkflowSummary):
-    workflow: WorkflowDocument
+    workflow: EditableDocument
 
 
 class VersionSummary(ContractModel):
@@ -48,4 +53,4 @@ class VersionSummary(ContractModel):
 
 
 class SavedVersion(VersionSummary):
-    workflow: WorkflowDocument
+    workflow: EditableDocument

@@ -3,14 +3,15 @@ import json
 import logging
 from collections import defaultdict
 from datetime import UTC, datetime
-from pathlib import Path
+from shutil import copyfile
 from time import perf_counter
 from uuid import UUID
 
 from . import execution_ml as ml
+from .checkpoints import CheckpointPlan, load_output, plan_outputs, run_dir, save_output
 from .config import settings
 from .db.models import ExperimentRecord
-from .domain import Workflow
+from .domain import Diagnostic, Workflow
 from .execution_ai import check_ollama, complete, verify_client
 from .execution_data import Dataset, load_dataset, transform
 from .execution_diagnostics import ExecutionError, format_trace
@@ -34,7 +35,9 @@ def describe(workflow: Workflow, order: list[UUID], registry: BlockRegistry):
         yield node, spec.config_model.model_validate(node.config)
 
 
-def planned_trials(workflow: Workflow, order: list[UUID], registry: BlockRegistry) -> int:
+def planned_trials(workflow: Workflow, order: list[UUID], registry: BlockRegistry, reused=(),
+                   diagnostics: list[Diagnostic] | None = None) -> int:
+    reused = set(reused)
     counts = {}
     total = 0
     incoming = incoming_edges(workflow)
@@ -54,13 +57,21 @@ def planned_trials(workflow: Workflow, order: list[UUID], registry: BlockRegistr
             counts[node.id, "folds"] = counts_by_port["dataset"] * getattr(config, "n_splits", 1)
         elif kind.startswith("nef.model."):
             counts[node.id, "estimator"] = 1
-        elif kind in {"nef.training.fit", "nef.training.train_predict"}:
+        elif kind in {"nef.training.fit", "nef.training.train_predict"} and node.id not in reused:
             total += counts_by_port["folds"] * counts_by_port["estimators"] * config.repetitions
+        # Count collections without constructing a separate object for every path.
+        variants = max(counts.get((node.id, "dataset"), 0), counts_by_port["dataset"])
+        if diagnostics is not None and variants > settings.NEF_MAX_DATASET_VARIANTS:
+            diagnostics.append(Diagnostic(code="DATASET_EXPANSION", nodeId=node.id, message=(
+                f"Ветки графа создают {variants} вариантов данных в одном блоке. "
+                f"Предел · {settings.NEF_MAX_DATASET_VARIANTS}. Проверьте повторные объединения веток."
+            )))
+            return 0
+        if diagnostics is not None and total > 2_147_483_647:
+            diagnostics.append(Diagnostic(code="TRIAL_OVERFLOW", nodeId=node.id,
+                                          message="Число испытаний не помещается в счётчик запуска."))
+            return 0
     return total
-
-
-def run_dir(run_id: UUID) -> Path:
-    return settings.NEF_RUNTIME_DIR / "runs" / str(run_id)
 
 
 def read_report(run_id: UUID) -> dict:
@@ -92,13 +103,20 @@ def dataset_context(datasets: list[Dataset], focus: tuple[str, ...]) -> str:
 
 
 class Execution:
-    def __init__(self, run_id: UUID):
+    def __init__(self, run_id: UUID, plan: CheckpointPlan | None = None):
         self.run_id = run_id
+        self.plan = plan
+        self.restore_ids = set(plan.reused) if plan else set()
+        self.last_report = 0.0
+        self.reported_node = None
         self.path = run_dir(run_id)
         self.cancel = asyncio.Event()
         self.completed = 0
         self.active = None
         self.finished: list[str] = []
+        self.reused: list[str] = []
+        self.failed: list[str] = []
+        self.checkpoints: dict[str, str] = {}
         self.events: list[dict] = []
         self.measurements: list[dict] = []
         self.tables: dict[str, list[dict]] = {}
@@ -109,9 +127,14 @@ class Execution:
             raise Cancelled()
 
     def save(self):
-        write_report(self.run_id, {"active": self.active, "finished": self.finished, "steps": self.events,
+        restoring = self.active and UUID(self.active) in self.restore_ids
+        write_report(self.run_id, {"active": None if restoring else self.active, "finished": self.finished, "steps": self.events,
+                                  "failed": self.failed, "reused": self.reused, "checkpoints": self.checkpoints,
+                                  "sourceRunId": str(self.plan.source) if self.plan and self.plan.source else None,
                                   "measurements": self.measurements, "tables": self.tables, "artifacts": self.artifacts,
                                   "completedTrials": self.completed})
+        self.last_report = perf_counter()
+        self.reported_node = self.active
 
     def event(self, label: str, detail: str | None = None, *, level="info", context="", duration=None, trace=""):
         step = {"ids": [self.active] if self.active else [], "label": label, "completed": self.completed,
@@ -125,9 +148,14 @@ class Execution:
         if trace:
             step["trace"] = trace
         self.events.append(step)
-        self.save()
+        # Coalesce rapid progress updates, but persist failures, checkpoints and final status immediately.
+        if (level != "info" or not self.active or self.reported_node != self.active
+                or duration is not None or perf_counter() - self.last_report >= 0.2):
+            self.save()
 
     def failure(self, label, error, *, context="", duration=None):
+        if self.active and self.active not in self.failed:
+            self.failed.append(self.active)
         message = str(error) if isinstance(error, ExecutionError) else (
             f"Сбой бэкенда ({type(error).__name__}). Место возникновения указано в трассировке."
         )
@@ -243,7 +271,20 @@ class Execution:
             return {}
         raise ExecutionError(f"Исполнитель блока «{label}» отсутствует.")
 
+    def restore(self, node_id):
+        source = self.plan.source
+        outputs, files = load_output(source, node_id, self.plan.keys[node_id])
+        for item in files:
+            identifier = len(self.artifacts)
+            copyfile(run_dir(source) / f"{item['id']}.csv", self.path / f"{identifier}.csv")
+            self.artifacts.append({**item, "id": identifier})
+        return outputs
+
     async def run(self, workflow, order, registry):
+        if self.plan is None:
+            self.plan = await asyncio.to_thread(plan_outputs, workflow, order, registry)
+            if self.plan.required:
+                raise ExecutionError("Выбранный старт требует контрольной точки.")
         incoming = incoming_edges(workflow)
         nodes = {node.id: node for node in workflow.nodes}
         values = {}
@@ -278,17 +319,22 @@ class Execution:
                 context += f" · тип «{config.type}»"
             if datasets:
                 context += "\n\nВходные данные\n" + dataset_context(datasets, focus)
-            self.event("Выполняется · " + label, context=context)
+            reuse = node.id in self.restore_ids
+            first_artifact = len(self.artifacts)
+            self.event(("Восстановление · " if reuse else "Выполняется · ") + label, context=context)
             started = perf_counter()
             try:
-                outputs = await self.run_node(node, config, inputs)
+                if reuse:
+                    outputs = await asyncio.to_thread(self.restore, node.id)
+                    self.measurements.extend(outputs.get("metrics", []))
+                else:
+                    outputs = await self.run_node(node, config, inputs)
                 self.check_cancelled()
                 for port, output in outputs.items():
                     values[node.id, port] = output
                 if node.block_type == "nef.table":
                     previews = [data.preview() for data in outputs["dataset"]]
                     self.tables[str(node.id)] = previews
-                self.finished.append(str(node.id))
                 output_datasets = outputs.get("dataset", [])
                 detail = ""
                 if output_datasets:
@@ -297,7 +343,15 @@ class Execution:
                         changes = [f"«{before.name}» · строк {len(before.frame)} → {len(after.frame)}"
                                    for before, after in zip(datasets[:3], output_datasets)]
                         detail = "\n".join(changes) + "\n\n" + detail
-                self.event("Готово · " + label, context=detail, duration=perf_counter() - started)
+                files = self.artifacts[first_artifact:]
+                key = self.plan.keys[node.id]
+                await asyncio.to_thread(save_output, self.run_id, node.id, key, outputs, files)
+                self.checkpoints[str(node.id)] = key
+                if reuse:
+                    self.reused.append(str(node.id))
+                self.finished.append(str(node.id))
+                self.event(("Восстановлено · " if reuse else "Готово · ") + label,
+                           context=detail, duration=perf_counter() - started)
             except Cancelled:
                 raise
             except Exception as error:
@@ -310,8 +364,8 @@ class Executor:
     def __init__(self):
         self.jobs: dict[UUID, tuple[Execution, asyncio.Task]] = {}
 
-    def start(self, run_id, workflow, order, registry, sessions):
-        job = Execution(run_id)
+    def start(self, run_id, workflow, order, registry, sessions, plan=None):
+        job = Execution(run_id, plan)
         task = asyncio.create_task(self.execute(job, workflow, order, registry, sessions))
         self.jobs[run_id] = job, task
 

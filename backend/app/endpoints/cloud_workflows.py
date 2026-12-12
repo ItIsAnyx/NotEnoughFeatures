@@ -17,6 +17,7 @@ from ..config import settings
 from ..db.cloud import CloudWorkflow, CloudWorkflowVersion
 from ..db.workflow_schemas import WorkflowDocument
 from ..domain import ContractModel
+from .workflow_storage import Limit, Offset
 
 router = APIRouter(prefix="/api/cloud/workflows", tags=["Optional cloud snapshots"])
 bearer = HTTPBearer(auto_error=False)
@@ -89,12 +90,13 @@ def auth_config(request: Request, response: Response):
 
 
 @router.get("", response_model=list[CloudSummary])
-def list_workflows(access: Access):
+def list_workflows(access: Access, limit: Limit = 100, offset: Offset = 0):
     try:
         with access.session.begin():
             set_owner(access)
             rows = access.session.scalars(select(CloudWorkflow)
-                .where(CloudWorkflow.owner_id == access.owner).order_by(CloudWorkflow.updated_at.desc()).limit(100))
+                .where(CloudWorkflow.owner_id == access.owner).order_by(CloudWorkflow.updated_at.desc(), CloudWorkflow.workflow_id)
+                .limit(limit).offset(offset))
             return [CloudSummary(id=row.workflow_id, name=row.name, revision=row.revision, updated_at=row.updated_at)
                     for row in rows]
     except SQLAlchemyError as error:
@@ -167,13 +169,13 @@ def delete_workflow(workflow_id: UUID, revision: Annotated[int, Query(ge=1)], ac
 
 
 @router.get("/{workflow_id}/versions", response_model=list[CloudVersionSummary])
-def list_versions(workflow_id: UUID, access: Access):
+def list_versions(workflow_id: UUID, access: Access, limit: Limit = 100, offset: Offset = 0):
     try:
         with access.session.begin():
             set_owner(access)
             rows = access.session.execute(select(CloudWorkflowVersion.revision, CloudWorkflowVersion.created_at)
                 .where(CloudWorkflowVersion.owner_id == access.owner, CloudWorkflowVersion.workflow_id == workflow_id)
-                .order_by(CloudWorkflowVersion.revision.desc()).limit(100))
+                .order_by(CloudWorkflowVersion.revision.desc()).limit(limit).offset(offset))
             return [CloudVersionSummary(revision=row.revision, created_at=row.created_at) for row in rows]
     except SQLAlchemyError as error:
         raise HTTPException(503, "Cloud storage is unavailable or not initialized") from error
